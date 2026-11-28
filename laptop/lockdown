@@ -139,7 +139,7 @@ def start(end, keys=True, net=False, video=None, cap=None, broadcast=True, sessi
         notify("Lockdown", "A lockdown is already running."); return
     save({"end": end, "keys": keys, "net": net, "video": video, "cap": cap or end, "session": session,
           "win": active_window().get("address") if keys else None})
-    if session: run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-on", FOCUS_LIST)
+    if session: run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-on", FOCUS_LIST); workspace_keys(False)
     if keys: fullscreen()
     if video: keys_lock(video=True); mice_enabled(False)
     elif keys: keys_lock()
@@ -229,6 +229,7 @@ def focus_addr(addr): hl(f'hl.dispatch(hl.dsp.focus({{ window = {lua_str("addres
 
 def session_tick(s):
     f = s["session"]
+    workspace_keys(False)  # re-strip if a config reload brought them back
     wins = clients()
     addrs = {c["address"] for c in wins}
     for c in wins:
@@ -259,7 +260,25 @@ def session_tick(s):
     return s
 
 
+MODS = ((64, "SUPER"), (1, "SHIFT"), (8, "ALT"), (4, "CTRL"))  # hl.unbind wants this order
+WS_BIND = ("workspace", "monitor")  # bind descriptions that change workspace
+
+
+def workspace_keys(on):
+    """Off: unbind every workspace-switching key, so there's nothing to switch (not a switch then snap back).
+    On: reload the Hyprland config, which restores them."""
+    if on: run("hyprctl", "reload"); return
+    try: binds = json.loads(run("hyprctl", "-j", "binds").stdout)
+    except Exception: return
+    for b in binds:
+        if b.get("submap") or not any(w in b.get("description", "").lower() for w in WS_BIND): continue
+        key = b["key"] or f"code:{b['keycode']}"
+        combo = " + ".join([n for m, n in MODS if b["modmask"] & m] + [key])
+        hl(f"hl.unbind({lua_str(combo)})")
+
+
 def end_session(s):
+    workspace_keys(True)
     run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-off")
     f = s.get("session") or {}
     for a, ws in f.get("jailed", {}).items():
