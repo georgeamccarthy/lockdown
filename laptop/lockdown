@@ -6,18 +6,24 @@
   lockdown focus <min>     lock the current window (no keybindings)
   lockdown net <min>       block the internet except ~/.config/lockdown/allow.txt
   lockdown both <min>      focus + net
+  lockdown session <min>   focus session: only this workspace's programs + open Helium tabs
   lockdown status          show what's locked
   lockdown daemon          (systemd) enforce locks, sync with the phone over ntfy
 """
-import json, os, subprocess, sys, threading, time, urllib.request
+import json, os, subprocess, sys, threading, time, urllib.parse, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import helium_tabs
 
 TOPIC = "lockdown-c3a976b99723272032c7774a"
 DEVICE = "laptop"
 STATE = os.path.expanduser("~/.local/state/lockdown/state.json")
 ALLOW = os.path.expanduser("~/.config/lockdown/allow.txt")
+FOCUS_ALLOW = os.path.expanduser("~/.config/lockdown/focus-allow.txt")
+FOCUS_LIST = os.path.expanduser("~/.local/state/lockdown/focus-urls.list")
 QUEUE = os.path.expanduser("~/.local/state/lockdown/held.jsonl")  # browser opens held until the lockdown ends
 
 # State: {"end": epoch (estimate for videos), "keys": bool, "net": bool, "cap": hard stop,
+#         "session": {"ws", "classes", "known", "jailed": {addr: ws}, "last_ok"} for focus sessions,
 #         "win": locked window address, "video": {"player", "title", "len", "max"} | absent}
 
 
@@ -128,19 +134,121 @@ def start_video():
 
 # ---- starting ----
 
-def start(end, keys=True, net=False, video=None, cap=None, broadcast=True):
+def start(end, keys=True, net=False, video=None, cap=None, broadcast=True, session=None):
     if active(state()):
         notify("Lockdown", "A lockdown is already running."); return
-    save({"end": end, "keys": keys, "net": net, "video": video, "cap": cap or end, "win": active_window().get("address")})
+    save({"end": end, "keys": keys, "net": net, "video": video, "cap": cap or end, "session": session,
+          "win": active_window().get("address") if keys else None})
+    if session: run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-on", FOCUS_LIST)
     if keys: fullscreen()
     if video: keys_lock(video=True); mice_enabled(False)
     elif keys: keys_lock()
     if net: net_on()
-    if video: notify("Lockdown", f"Locked until “{video['title']}” finishes (~{hhmm(end)}). Space pauses.")
+    if session:
+        n = sum(1 for _ in open(FOCUS_LIST))
+        notify("Focus session", f"Until {hhmm(end)}: {', '.join(c.split('.')[-1] for c in session['classes'])} and {n} allowed pages.")
+    elif video: notify("Lockdown", f"Locked until “{video['title']}” finishes (~{hhmm(end)}). Space pauses.")
     else:
         what = " + ".join(x for x, on in (("keys", keys), ("internet", net)) if on)
         notify("Lockdown", f"{what}: locked until {hhmm(end)}")
     if broadcast: post(f"LOCK {end} {DEVICE}")
+
+
+# ---- focus sessions ----
+
+def clients():
+    try: return json.loads(run("hyprctl", "-j", "clients").stdout)
+    except Exception: return []
+
+
+def active_ws():
+    try: return json.loads(run("hyprctl", "-j", "activeworkspace").stdout)["id"]
+    except Exception: return None
+
+
+def url_entry(url):
+    """Open tab -> URLAllowlist entry: whole site if you were on its front page, else that exact page."""
+    if url.startswith("file://"): return url
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname: return None
+    if u.path in ("", "/"): return u.hostname
+    return u.hostname + u.path + ("?" + u.query if u.path == "/watch" and u.query else "")
+
+
+def start_session(ws_ids, end):
+    wins = clients()
+    classes = sorted({c["class"] for c in wins if c["workspace"]["id"] in ws_ids})
+    if not classes:
+        notify("Lockdown", "No windows on that workspace."); return
+    allow = []
+    if any("helium" in c.lower() for c in classes):
+        allow = [e for e in map(url_entry, helium_tabs.open_tabs()) if e]
+    try: allow += [l.strip() for l in open(FOCUS_ALLOW) if l.strip() and not l.startswith("#")]
+    except FileNotFoundError: pass
+    os.makedirs(os.path.dirname(FOCUS_LIST), exist_ok=True)
+    open(FOCUS_LIST, "w").write("\n".join(dict.fromkeys(allow)) + "\n")
+    ok = next((c["address"] for c in wins if c["workspace"]["id"] in ws_ids), None)
+    session = {"ws": ws_ids, "classes": classes, "known": [c["address"] for c in wins], "jailed": {}, "last_ok": ok}
+    start(end, keys=False, session=session)
+
+
+def hide_jail():
+    try: shown = [m["specialWorkspace"]["name"] for m in json.loads(run("hyprctl", "-j", "monitors").stdout)]
+    except Exception: return
+    if "special:focusjail" in shown: hl('hl.dispatch(hl.dsp.workspace.toggle_special("focusjail"))')
+
+
+def focus_addr(addr): hl(f'hl.dispatch(hl.dsp.focus({{ window = {lua_str("address:" + addr)} }}))')
+
+
+def session_tick(s):
+    f = s["session"]
+    wins = clients()
+    addrs = {c["address"] for c in wins}
+    for c in wins:
+        a = c["address"]
+        if a in f["known"] or a in f["jailed"]: continue
+        if c["class"] in f["classes"]:
+            f["known"].append(a); continue  # another window of an allowed program: fine
+        # A program that wasn't part of the session: lock it away until the end (not closed, nothing lost).
+        f["jailed"][a] = c["workspace"]["id"]
+        focus_addr(a); hl('hl.dispatch(hl.dsp.window.move({ workspace = "special:focusjail" }))')
+        hide_jail()
+        if f.get("last_ok"): focus_addr(f["last_ok"])
+        notify("Focus session", f"{c['class']} isn't part of this session; it'll be back when it ends.")
+    f["jailed"] = {a: w for a, w in f["jailed"].items() if a in addrs}
+    hide_jail()
+    w = active_window()
+    if w.get("address") and w["workspace"]["id"] in f["ws"]:
+        f["last_ok"] = w["address"]
+    elif active_ws() not in f["ws"] and f.get("last_ok") in addrs:
+        focus_addr(f["last_ok"])  # wandered to another workspace: back you go
+    return s
+
+
+def end_session(s):
+    run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-off")
+    f = s.get("session") or {}
+    for a, ws in f.get("jailed", {}).items():
+        focus_addr(a); hl(f'hl.dispatch(hl.dsp.window.move({{ workspace = {lua_str(str(ws))} }}))')
+    hide_jail()
+    if f.get("last_ok"): focus_addr(f["last_ok"])
+
+
+def pick_workspaces():
+    """This workspace, optionally plus others."""
+    chosen = [active_ws()]
+    while True:
+        others = {}
+        for c in clients():
+            wid = c["workspace"]["id"]
+            if wid > 0 and wid not in chosen: others.setdefault(wid, []).append(c["class"].split(".")[-1])
+        opts = [f"󰐊\tStart\tWorkspaces {', '.join(map(str, chosen))}"]
+        opts += [f"󰐕\tAdd workspace {w}\t{', '.join(sorted(set(n)))}" for w, n in sorted(others.items())]
+        c = pick("Focus session", *opts)
+        if not c: return None
+        if c.startswith("Start"): return chosen
+        chosen.append(int(c.split("\t")[0].split()[-1]))
 
 
 # ---- holding browser opens ----
@@ -193,6 +301,7 @@ def picker():
         notify("Lockdown", status()); return
     mode = pick("Lockdown",
                 "󰗃\tThis video\tStay on the playing video until it finishes",
+                "󰄉\tFocus session\tOnly this workspace's programs and open tabs",
                 "󰈈\tFocus\tStay on the current window",
                 "󰖪\tInternet block\tOnly Claude + allowlist",
                 "󰒃\tFocus + internet block\tBoth")
@@ -201,12 +310,17 @@ def picker():
     if mode == "This video":
         time.sleep(0.3)  # let focus return to the browser after the menu closes
         start_video(); return
+    ws = None
+    if mode == "Focus session":
+        ws = pick_workspaces()
+        if not ws: return
     t = pick("How long?", "25 min", "40 min", "60 min", "90 min", "120 min", "Custom…")
     if not t: return
     mins = ask_text("Minutes") if t.startswith("Custom") else t.split()[0]
     if not mins.isdigit(): return
     end = int(time.time()) + int(mins) * 60
-    if mode == "Focus": start(end, keys=True)
+    if mode == "Focus session": start_session(ws, end)
+    elif mode == "Focus": start(end, keys=True)
     elif mode == "Internet block": start(end, keys=False, net=True)
     else: start(end, keys=True, net=True)
 
@@ -217,6 +331,8 @@ def status():
     if s.get("video"):
         v = s["video"]
         return f"Video lockdown: “{v['title']}”, {int(v['max'] // 60)} of {int(v['len'] // 60)} min, ends ~{hhmm(s['end'])}"
+    if s.get("session"):
+        return f"Focus session on workspace {', '.join(map(str, s['session']['ws']))} until {hhmm(s['end'])}, {int((s['end'] - time.time()) // 60)} min left"
     parts = [x for x, on in (("keys", s.get("keys")), ("internet", s.get("net"))) if on]
     return f"Locked ({', '.join(parts)}) until {hhmm(s['end'])}, {int((s['end'] - time.time()) // 60)} min left"
 
@@ -263,11 +379,14 @@ def enforce():
                 mice_enabled(False); last_mice = time.time()  # catches newly connected mice
             if s.get("net") and time.time() - last_net > 120:
                 net_on(); last_net = time.time()  # re-resolve allowlist IPs
+            if s.get("session"):
+                s = session_tick(s); save(s)
             if s.get("video"):
                 s = track_video(s); save(s)
                 if not active(s): post(f"END {int(time.time())} {DEVICE}")
             was = s
         elif was is not None or submap().startswith("lockdown"):
+            if (was or {}).get("session"): end_session(was)
             keys_unlock(); mice_enabled(True); net_off(); last_net = 0
             if was is not None: notify("Lockdown over", "Everything's unlocked.")
             release_held()
@@ -304,7 +423,8 @@ def main():
     mins = lambda: int(time.time()) + int(a[1]) * 60
     if cmd == "menu": picker()
     elif cmd == "daemon":
-        if not active(state()): net_off(); mice_enabled(True)
+        if not active(state()):
+            net_off(); mice_enabled(True); run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-off")
         threading.Thread(target=listen, daemon=True).start(); enforce()
     elif cmd == "status": print(status())
     elif cmd == "hold": sys.exit(hold(a[1:]))
@@ -312,6 +432,7 @@ def main():
     elif cmd == "focus" and len(a) > 1: start(mins(), keys=True)
     elif cmd == "net" and len(a) > 1: start(mins(), keys=False, net=True)
     elif cmd == "both" and len(a) > 1: start(mins(), keys=True, net=True)
+    elif cmd == "session" and len(a) > 1: start_session([active_ws()], mins())
     elif cmd.isdigit(): start(int(time.time()) + int(cmd) * 60, keys=True)
     else: print(__doc__)
 
