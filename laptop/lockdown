@@ -21,6 +21,7 @@ ALLOW = os.path.expanduser("~/.config/lockdown/allow.txt")
 FOCUS_ALLOW = os.path.expanduser("~/.config/lockdown/focus-allow.txt")
 FOCUS_LIST = os.path.expanduser("~/.local/state/lockdown/focus-urls.list")
 QUEUE = os.path.expanduser("~/.local/state/lockdown/held.jsonl")  # browser opens held until the lockdown ends
+LOG = os.path.expanduser("~/.local/state/lockdown/log.jsonl")  # what was allowed/blocked and why (for debugging)
 
 # State: {"end": epoch (estimate for videos), "keys": bool, "net": bool, "cap": hard stop,
 #         "session": {"ws", "classes", "known", "jailed": {addr: ws}, "last_ok"} for focus sessions,
@@ -40,6 +41,14 @@ def save(s):
 def active(s):
     if s.get("video"): return s.get("end", 0) > 0 and time.time() < s.get("cap", 0)
     return s.get("end", 0) > time.time()
+
+
+def log(event, **kw):
+    """Append one JSON line to LOG: {"t", "event", ...}. Never let logging break enforcement."""
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f: f.write(json.dumps({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "event": event, **kw}) + "\n")
+    except Exception: pass
 
 
 def run(*a): return subprocess.run(a, capture_output=True, text=True)
@@ -151,6 +160,8 @@ def start(end, keys=True, net=False, video=None, cap=None, broadcast=True, sessi
     else:
         what = " + ".join(x for x, on in (("keys", keys), ("internet", net)) if on)
         notify("Lockdown", f"{what}: locked until {hhmm(end)}")
+    log("start", end=hhmm(end), keys=keys, net=net, video=(video or {}).get("title"),
+        session=session and {"ws": session["ws"], "classes": session["classes"]})
     if broadcast: post(f"LOCK {end} {DEVICE}")
 
 
@@ -201,6 +212,12 @@ FILES = "io.github.lgse.Strata"
 HOME = os.path.expanduser("~")
 
 
+def file_portal(pid):
+    """Strata running as the FileChooser portal (`strata --portal`): browser Save/Open dialogs."""
+    try: return b"--portal" in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    except OSError: return False
+
+
 def downloads_only(pid):
     try: return b"LOCKDOWN_DOWNLOADS=1" in open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
     except OSError: return False
@@ -236,9 +253,15 @@ def session_tick(s):
         a = c["address"]
         if a in f["known"] or a in f["jailed"]: continue
         if not c["class"]: continue  # still mapping; judge it once it has a class
-        if c["class"] in f["classes"] or c["class"] in ALWAYS_OK or (c["class"] == FILES and downloads_only(c["pid"])):
-            f["known"].append(a); continue  # another window of an allowed program (or Downloads-only files): fine
-        if c["class"] == FILES: open_downloads()  # Super+Shift+F: swap in the Downloads-only one
+        why = ("session program" if c["class"] in f["classes"] else "system dialog" if c["class"] in ALWAYS_OK
+               else "file dialog (portal)" if c["class"] == FILES and file_portal(c["pid"])
+               else "downloads-only files" if c["class"] == FILES and downloads_only(c["pid"]) else None)
+        info = {"class": c["class"], "title": c.get("title", "")[:120], "pid": c["pid"], "addr": a}
+        if why:
+            log("allow", why=why, **info)
+            f["known"].append(a); continue  # another window of an allowed program, a file dialog, etc.: fine
+        log("jail", why="not part of session", **info)
+        if c["class"] == FILES: open_downloads(); log("open-downloads")  # Super+Shift+F: swap in the Downloads-only one
         # A program that wasn't part of the session: lock it away until the end (not closed, nothing lost).
         f["jailed"][a] = c["workspace"]["id"]
         focus_addr(a); hl('hl.dispatch(hl.dsp.window.move({ workspace = "special:focusjail" }))')
@@ -251,11 +274,13 @@ def session_tick(s):
     wsname = (w.get("workspace") or {}).get("name", "")
     if wsname.startswith("special:"):
         # Scratchpad etc. would be a side door to other programs: close it.
+        log("close-special", ws=wsname, cls=w.get("class"))
         hl(f'hl.dispatch(hl.dsp.workspace.toggle_special({lua_str(wsname[8:])}))')
     elif w.get("address") and w["workspace"]["id"] in f["ws"]:
         f["last_ok"] = w["address"]
     if active_ws() not in f["ws"]:
         # Wandered to another workspace: back to the focus workspace.
+        log("ws-return", was=active_ws(), to=f["ws"][0])
         hl(f'hl.dispatch(hl.dsp.focus({{ workspace = {lua_str(str(f["ws"][0]))} }}))')
     return s
 
@@ -313,6 +338,7 @@ def hold(args):
     if not (active(s) and s.get("keys")): return 1
     os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
     with open(QUEUE, "a") as f: f.write(json.dumps(args) + "\n")
+    log("hold", args=args)
     notify("Lockdown", f"Held until the lockdown ends: {' '.join(args)[:100]}")
     return 0
 
@@ -332,6 +358,7 @@ def keep_window(s):
     if not want: return
     w = active_window()
     if w.get("address") != want:
+        log("refocus", cls=w.get("class"), title=w.get("title", "")[:120])
         hl(f'hl.dispatch(hl.dsp.focus({{ window = {lua_str("address:" + want)} }}))')
         w = active_window()
     if w.get("address") == want and not w.get("fullscreen"):
@@ -442,7 +469,7 @@ def enforce():
         elif was is not None or submap().startswith("lockdown"):
             if (was or {}).get("session"): end_session(was)
             keys_unlock(); mice_enabled(True); net_off(); last_net = 0
-            if was is not None: notify("Lockdown over", "Everything's unlocked.")
+            if was is not None: log("end"); notify("Lockdown over", "Everything's unlocked.")
             release_held()
             save({"end": 0}); was = None
         time.sleep(1)
