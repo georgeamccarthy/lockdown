@@ -1,0 +1,6 @@
+[Unit]
+Description=Bedtime lockdown check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/lockdown-bedtime

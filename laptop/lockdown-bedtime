@@ -1,0 +1,29 @@
+#!/bin/bash
+# Root, every minute (lockdown-bedtime.timer): power off inside the bedtime window, warn before it.
+# NOW=HHMM DRY=1 lockdown-bedtime  -> test without acting.
+set -euo pipefail
+source /etc/lockdown/bedtime.conf
+m() { local t=${1/:/}; echo $(( 10#${t:0:2} * 60 + 10#${t:2:2} )); }
+now=$(m "${NOW:-$(date +%H%M)}"); s=$(m "$START"); e=$(m "$END")
+inside=0
+if (( s <= e )); then (( now >= s && now < e )) && inside=1
+else (( now >= s || now < e )) && inside=1; fi
+until_start=$(( (s - now + 1440) % 1440 ))
+
+say() {  # notify every graphical user session
+  [[ ${DRY:-} ]] && { echo "notify: $1"; return; }
+  for bus in /run/user/*/bus; do
+    uid=$(basename "$(dirname "$bus")")
+    sudo -u "#$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" notify-send -u critical "Bedtime" "$1" 2>/dev/null || true
+  done
+}
+
+if (( inside )); then
+  [[ ${DRY:-} ]] && { echo "would power off"; exit 0; }
+  say "Bedtime ($START–$END). Powering off."; sleep 5; systemctl poweroff
+elif (( until_start == 15 || until_start == 5 || until_start == 1 )); then
+  say "Laptop powers off in $until_start min (bedtime $START–$END). Save your work."
+else
+  [[ ${DRY:-} ]] && echo "outside window, $until_start min to start"
+fi
+exit 0

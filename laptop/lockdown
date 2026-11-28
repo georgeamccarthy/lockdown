@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""lockdown — focus lockdowns for this laptop, synced with the phone.
+
+  lockdown                 open the picker (what the Lockdown menu entry runs)
+  lockdown video           lock to the video playing in the browser until it finishes
+  lockdown focus <min>     lock the current window (no keybindings)
+  lockdown net <min>       block the internet except ~/.config/lockdown/allow.txt
+  lockdown both <min>      focus + net
+  lockdown status          show what's locked
+  lockdown daemon          (systemd) enforce locks, sync with the phone over ntfy
+"""
+import json, os, subprocess, sys, threading, time, urllib.request
+
+TOPIC = "lockdown-c3a976b99723272032c7774a"
+DEVICE = "laptop"
+STATE = os.path.expanduser("~/.local/state/lockdown/state.json")
+ALLOW = os.path.expanduser("~/.config/lockdown/allow.txt")
+QUEUE = os.path.expanduser("~/.local/state/lockdown/held.jsonl")  # browser opens held until the lockdown ends
+
+# State: {"end": epoch (estimate for videos), "keys": bool, "net": bool, "cap": hard stop,
+#         "win": locked window address, "video": {"player", "title", "len", "max"} | absent}
+
+
+def state():
+    try: return json.load(open(STATE))
+    except Exception: return {"end": 0}
+
+
+def save(s):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"; json.dump(s, open(tmp, "w")); os.replace(tmp, STATE)
+
+
+def active(s):
+    if s.get("video"): return s.get("end", 0) > 0 and time.time() < s.get("cap", 0)
+    return s.get("end", 0) > time.time()
+
+
+def run(*a): return subprocess.run(a, capture_output=True, text=True)
+def hl(lua): run("hyprctl", "eval", lua)
+def submap(): return run("hyprctl", "submap").stdout.strip()
+def hhmm(t): return time.strftime("%H:%M", time.localtime(t))
+def notify(*a): subprocess.run(["notify-send", *a])
+def lua_str(x): return json.dumps(x)  # device names are data: quote them, never splice raw
+
+
+# ---- input locking ----
+
+def keys_lock(video=False):
+    if video:
+        # catchall swallows every key; only play/pause and volume get through.
+        hl('hl.define_submap("lockdown-video", function()'
+           ' hl.bind("catchall", hl.dsp.no_op())'
+           ' hl.bind("SPACE", hl.dsp.exec_cmd("playerctl -p chromium play-pause"))'
+           ' hl.bind("XF86AudioPlay", hl.dsp.exec_cmd("playerctl -p chromium play-pause"))'
+           ' hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"))'
+           ' hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"))'
+           ' hl.bind("XF86AudioMute", hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"))'
+           ' end)')
+        hl('hl.dispatch(hl.dsp.submap("lockdown-video"))')
+    else:
+        # An empty submap swallows every keybinding, so no app/workspace switching.
+        hl('hl.define_submap("lockdown", function() hl.bind("F24", hl.dsp.exec_cmd("true")) end)')
+        hl('hl.dispatch(hl.dsp.submap("lockdown"))')
+
+
+def keys_unlock(): hl('hl.dispatch(hl.dsp.submap("reset"))')
+
+
+def mice():
+    try: return [m["name"] for m in json.loads(run("hyprctl", "-j", "devices").stdout)["mice"]]
+    except Exception: return []
+
+
+def mice_enabled(on):
+    for name in mice():
+        hl(f'hl.device({{ name = {lua_str(name)}, enabled = {"true" if on else "false"} }})')
+
+
+def net_on(): run("sudo", "-n", "/usr/local/bin/lockdown-net", "on", ALLOW)
+def net_off(): run("sudo", "-n", "/usr/local/bin/lockdown-net", "off")
+
+
+def active_window():
+    try: return json.loads(run("hyprctl", "-j", "activewindow").stdout) or {}
+    except Exception: return {}
+
+
+def fullscreen():
+    win = active_window()
+    if win and not win.get("fullscreen"):
+        hl('hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen" }))')
+
+
+def post(msg):
+    try: urllib.request.urlopen(urllib.request.Request(f"https://ntfy.sh/{TOPIC}", data=msg.encode()), timeout=10)
+    except Exception as e: print("ntfy post failed:", e, file=sys.stderr)
+
+
+# ---- browser video via MPRIS ----
+
+def players():
+    """[{player, status, title, pos, len}] for browser media sessions."""
+    fmt = "{{playerInstance}}\t{{status}}\t{{position}}\t{{mpris:length}}\t{{xesam:title}}"
+    out = []
+    for line in run("playerctl", "-a", "metadata", "--format", fmt).stdout.splitlines():
+        p = line.split("\t")
+        if len(p) == 5 and p[0].startswith("chromium") and p[3].isdigit():
+            out.append({"player": p[0], "status": p[1], "pos": int(p[2] or 0) / 1e6,
+                        "len": int(p[3]) / 1e6, "title": p[4]})
+    return out
+
+
+def player(name):
+    return next((p for p in players() if p["player"] == name), None)
+
+
+def start_video():
+    ps = players()
+    p = next((x for x in ps if x["status"] == "Playing"), None) or (ps[0] if len(ps) == 1 else None)
+    if not p or p["len"] <= 0:
+        notify("Lockdown", "Start the YouTube video playing in the browser first."); return
+    left = p["len"] - p["pos"]
+    end = int(time.time() + left + 20)
+    start(end, keys=True, video={"player": p["player"], "title": p["title"], "len": p["len"], "max": p["pos"]},
+          cap=end + 2 * left + 600)
+
+
+# ---- starting ----
+
+def start(end, keys=True, net=False, video=None, cap=None, broadcast=True):
+    if active(state()):
+        notify("Lockdown", "A lockdown is already running."); return
+    save({"end": end, "keys": keys, "net": net, "video": video, "cap": cap or end, "win": active_window().get("address")})
+    if keys: fullscreen()
+    if video: keys_lock(video=True); mice_enabled(False)
+    elif keys: keys_lock()
+    if net: net_on()
+    if video: notify("Lockdown", f"Locked until “{video['title']}” finishes (~{hhmm(end)}). Space pauses.")
+    else:
+        what = " + ".join(x for x, on in (("keys", keys), ("internet", net)) if on)
+        notify("Lockdown", f"{what}: locked until {hhmm(end)}")
+    if broadcast: post(f"LOCK {end} {DEVICE}")
+
+
+# ---- holding browser opens ----
+
+def hold(args):
+    """Called by the /usr/local/bin/helium-browser shim. Exit 0 = held (don't open now)."""
+    s = state()
+    if not (active(s) and s.get("keys")): return 1
+    os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
+    with open(QUEUE, "a") as f: f.write(json.dumps(args) + "\n")
+    notify("Lockdown", f"Held until the lockdown ends: {' '.join(args)[:100]}")
+    return 0
+
+
+def release_held():
+    try: items = [json.loads(l) for l in open(QUEUE) if l.strip()]
+    except Exception: return
+    os.remove(QUEUE)
+    for args in items:
+        subprocess.Popen(["/usr/bin/helium-browser", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+
+def keep_window(s):
+    """If something else grabbed focus or fullscreen, put the locked window back."""
+    want = s.get("win")
+    if not want: return
+    w = active_window()
+    if w.get("address") != want:
+        hl(f'hl.dispatch(hl.dsp.focus({{ window = {lua_str("address:" + want)} }}))')
+        w = active_window()
+    if w.get("address") == want and not w.get("fullscreen"):
+        hl('hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen" }))')
+
+
+# ---- picker ----
+
+def pick(prompt, *opts):
+    r = run("omarchy-menu-select", prompt, *opts)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def ask_text(prompt):
+    r = run("omarchy-menu-input", prompt)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def picker():
+    if active(state()):
+        notify("Lockdown", status()); return
+    mode = pick("Lockdown",
+                "󰗃\tThis video\tStay on the playing video until it finishes",
+                "󰈈\tFocus\tStay on the current window",
+                "󰖪\tInternet block\tOnly Claude + allowlist",
+                "󰒃\tFocus + internet block\tBoth")
+    if not mode: return
+    mode = mode.split("\t")[0]
+    if mode == "This video":
+        time.sleep(0.3)  # let focus return to the browser after the menu closes
+        start_video(); return
+    t = pick("How long?", "25 min", "40 min", "60 min", "90 min", "120 min", "Custom…")
+    if not t: return
+    mins = ask_text("Minutes") if t.startswith("Custom") else t.split()[0]
+    if not mins.isdigit(): return
+    end = int(time.time()) + int(mins) * 60
+    if mode == "Focus": start(end, keys=True)
+    elif mode == "Internet block": start(end, keys=False, net=True)
+    else: start(end, keys=True, net=True)
+
+
+def status():
+    s = state()
+    if not active(s): return "Not locked"
+    if s.get("video"):
+        v = s["video"]
+        return f"Video lockdown: “{v['title']}”, {int(v['max'] // 60)} of {int(v['len'] // 60)} min, ends ~{hhmm(s['end'])}"
+    parts = [x for x, on in (("keys", s.get("keys")), ("internet", s.get("net"))) if on]
+    return f"Locked ({', '.join(parts)}) until {hhmm(s['end'])}, {int((s['end'] - time.time()) // 60)} min left"
+
+
+# ---- daemon ----
+
+def track_video(s):
+    """Follow the browser's media session; the lock ends when the video reaches its end."""
+    v = s["video"]
+    p = player(v["player"])
+    done = v["max"] >= v["len"] - 20
+    if not p:
+        # Media session gone. Fine at the end; if it stays gone mid-video the browser died.
+        v["gone"] = v.get("gone", 0) + 1
+        if done or v["gone"] > 60:
+            if not done: notify("Lockdown", "The video stopped (browser closed?), so the lockdown ended.")
+            s["end"] = 0
+        return s
+    v["gone"] = 0
+    if p["title"] != v["title"] or abs(p["len"] - v["len"]) > 2:
+        # Something else is playing: autoplay after the end, or an ad mid-video (just wait it out).
+        if done: s["end"] = 0
+        return s
+    if p["pos"] >= v["len"] - 1.5 or (p["status"] == "Stopped" and done):
+        s["end"] = 0; return s
+    if p["pos"] > v["max"] + 5:  # skipped ahead somehow: put it back
+        run("playerctl", "-p", v["player"], "position", str(v["max"])); return s
+    v["max"] = max(v["max"], p["pos"])
+    est = int(time.time() + (v["len"] - v["max"]) + 20)
+    if abs(est - s["end"]) > 30:  # pauses shifted the finish time: tell the phone
+        s["end"] = est; post(f"END {est} {DEVICE}")
+    return s
+
+
+def enforce():
+    was, last_net, last_mice = None, 0, 0
+    while True:
+        s = state()
+        if active(s):
+            want = "lockdown-video" if s.get("video") else "lockdown" if s.get("keys") else None
+            if want and submap() != want: keys_lock(video=bool(s.get("video")))
+            if want: keep_window(s)
+            if s.get("video") and time.time() - last_mice > 5:
+                mice_enabled(False); last_mice = time.time()  # catches newly connected mice
+            if s.get("net") and time.time() - last_net > 120:
+                net_on(); last_net = time.time()  # re-resolve allowlist IPs
+            if s.get("video"):
+                s = track_video(s); save(s)
+                if not active(s): post(f"END {int(time.time())} {DEVICE}")
+            was = s
+        elif was is not None or submap().startswith("lockdown"):
+            keys_unlock(); mice_enabled(True); net_off(); last_net = 0
+            if was is not None: notify("Lockdown over", "Everything's unlocked.")
+            release_held()
+            save({"end": 0}); was = None
+        time.sleep(1)
+
+
+def ask_join(t, frm):
+    r = run("notify-send", "-u", "critical", "-A", "lock=Lock laptop too", "--wait",
+            f"Lockdown started on {frm}", f"Lock this laptop until {hhmm(t)}?")
+    if r.stdout.strip() == "lock" and t > time.time(): start(t, keys=True, broadcast=False)
+
+
+def listen():
+    while True:
+        try:
+            with urllib.request.urlopen(f"https://ntfy.sh/{TOPIC}/json", timeout=90) as stream:
+                for line in stream:
+                    m = json.loads(line)
+                    if m.get("event") != "message": continue
+                    p = m.get("message", "").split()
+                    if len(p) != 3 or p[0] != "LOCK" or p[2] == DEVICE: continue
+                    t = int(p[1])
+                    if t > time.time() and not active(state()):
+                        threading.Thread(target=ask_join, args=(t, p[2]), daemon=True).start()
+        except Exception as e:
+            print("ntfy stream:", e, file=sys.stderr)
+        time.sleep(5)
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else "menu"
+    mins = lambda: int(time.time()) + int(a[1]) * 60
+    if cmd == "menu": picker()
+    elif cmd == "daemon":
+        if not active(state()): net_off(); mice_enabled(True)
+        threading.Thread(target=listen, daemon=True).start(); enforce()
+    elif cmd == "status": print(status())
+    elif cmd == "hold": sys.exit(hold(a[1:]))
+    elif cmd == "video": start_video()
+    elif cmd == "focus" and len(a) > 1: start(mins(), keys=True)
+    elif cmd == "net" and len(a) > 1: start(mins(), keys=False, net=True)
+    elif cmd == "both" and len(a) > 1: start(mins(), keys=True, net=True)
+    elif cmd.isdigit(): start(int(time.time()) + int(cmd) * 60, keys=True)
+    else: print(__doc__)
+
+
+main()

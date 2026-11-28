@@ -1,0 +1,10 @@
+[Unit]
+Description=Bedtime lockdown check every minute and at boot
+
+[Timer]
+OnBootSec=20s
+OnCalendar=*:*:00
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
