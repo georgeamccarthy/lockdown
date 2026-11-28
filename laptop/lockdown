@@ -354,8 +354,8 @@ def picker():
     if active(state()):
         notify("Lockdown", status()); return
     mode = pick("Lockdown",
-                "󰗃\tThis video\tStay on the playing video until it finishes",
                 "󰄉\tFocus session\tOnly this workspace's programs and open tabs",
+                "󰗃\tThis video\tStay on the playing video until it finishes",
                 "󰈈\tFocus\tStay on the current window",
                 "󰖪\tInternet block\tOnly Claude + allowlist",
                 "󰒃\tFocus + internet block\tBoth")
