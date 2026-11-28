@@ -70,6 +70,28 @@ object Lock {
         if (broadcast) thread { post("LOCK $end $DEVICE") }
     }
 
+    /** Act on one ntfy message from the other device. */
+    fun handle(c: Context, msg: String) {
+        val p = msg.split(" ")
+        if (p.size != 3 || p[2] == DEVICE) return
+        val end = p[1].toLongOrNull() ?: return
+        // END: the laptop's video lock moved its finish time (pauses, or it finished).
+        if (p[0] == "END") { if (active(c)) setEnd(c, end); return }
+        if (p[0] != "LOCK") return
+        // Laptop started a lockdown: lock straight away (the accessibility service lets us start activities from the background).
+        if (end * 1000 > System.currentTimeMillis() && end > end(c)) start(c, end, false)
+    }
+
+    /** Replay the last few hours of the topic (blocking): catches a laptop lockdown the stream missed. */
+    fun catchUp(c: Context) = runCatching {
+        val conn = URL("https://ntfy.sh/$TOPIC/json?poll=1&since=3h").openConnection() as HttpURLConnection
+        conn.connectTimeout = 5000; conn.readTimeout = 5000
+        conn.inputStream.bufferedReader().forEachLine { l ->
+            val j = JSONObject(l)
+            if (j.optString("event") == "message") handle(c, j.optString("message"))
+        }
+    }
+
     fun post(msg: String) = runCatching {
         val conn = URL("https://ntfy.sh/$TOPIC").openConnection() as HttpURLConnection
         conn.requestMethod = "POST"; conn.doOutput = true
@@ -97,9 +119,11 @@ class BlockerService : AccessibilityService() {
         override fun run() {
             if (Lock.active(this@BlockerService) && fg !in Lock.ALLOWED && fg != "com.android.systemui")
                 startActivity(Intent(this@BlockerService, LockActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            if (++n % 3 == 0) thread { Lock.catchUp(this@BlockerService) } // backstop if the sync stream is down
             h.postDelayed(this, 20_000)
         }
     }
+    private var n = 0
     override fun onServiceConnected() { h.post(check) }
     override fun onDestroy() { h.removeCallbacks(check); super.onDestroy() }
 
@@ -154,6 +178,10 @@ class MainActivity : Activity() {
         Lock.channels(this)
         requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0)
         startForegroundService(Intent(this, SyncService::class.java))
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        if (!pm.isIgnoringBatteryOptimizations(packageName))
+            startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:$packageName")))
+        thread { Lock.catchUp(this) }.join(6000) // a laptop lockdown already running? join it instead of picking a time
         if (Lock.active(this)) { Lock.start(this, Lock.until(this), false); finish(); return }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(64, 160, 64, 64) }
         val mins = EditText(this).apply { setText("40"); inputType = InputType.TYPE_CLASS_NUMBER; hint = "minutes" }
@@ -182,22 +210,20 @@ class SyncService : Service() {
         return START_STICKY
     }
 
+    // ntfy keeps messages for 12h, so every (re)connect asks for what came since the last one seen.
+    // Without this, a LOCK sent while the stream was down (doze, network change) was lost.
+    private var since = "10m"
+
     private fun loop() {
         while (running) {
             runCatching {
-                val conn = URL("https://ntfy.sh/${Lock.TOPIC}/json").openConnection() as HttpURLConnection
+                val conn = URL("https://ntfy.sh/${Lock.TOPIC}/json?since=$since").openConnection() as HttpURLConnection
                 conn.readTimeout = 90_000 // ntfy sends keepalives every 45s
                 conn.inputStream.bufferedReader().forEachLine { line ->
                     val j = JSONObject(line)
                     if (j.optString("event") != "message") return@forEachLine
-                    val p = j.optString("message").split(" ")
-                    if (p.size != 3 || p[2] == Lock.DEVICE) return@forEachLine
-                    val end = p[1].toLongOrNull() ?: return@forEachLine
-                    // END: the laptop's video lock moved its finish time (pauses, or it finished).
-                    if (p[0] == "END") { if (Lock.active(this)) Lock.setEnd(this, end); return@forEachLine }
-                    if (p[0] != "LOCK") return@forEachLine
-                    // Laptop started a lockdown: lock straight away (the accessibility service lets us start activities from the background).
-                    if (end * 1000 > System.currentTimeMillis() && end > Lock.end(this)) Lock.start(this, end, false)
+                    since = j.optString("id", since)
+                    Lock.handle(this, j.optString("message"))
                 }
             }
             Thread.sleep(5000)

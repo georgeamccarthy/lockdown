@@ -197,6 +197,27 @@ ALWAYS_OK = {"xdg-desktop-portal-gtk", "xdg-desktop-portal-gnome", "org.freedesk
              "hyprpolkitagent", "polkit-gnome-authentication-agent-1", "org.kde.polkit-kde-authentication-agent-1"}
 
 
+FILES = "io.github.lgse.Strata"
+HOME = os.path.expanduser("~")
+
+
+def downloads_only(pid):
+    try: return b"LOCKDOWN_DOWNLOADS=1" in open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+    except OSError: return False
+
+
+def open_downloads():
+    """The file manager in a sandbox that sees ~/Downloads and nothing else of home (to drag files into Claude)."""
+    if any(c["class"] == FILES and downloads_only(c["pid"]) for c in clients()): return
+    r = f"/run/user/{os.getuid()}"; wl = f"{r}/{os.environ.get('WAYLAND_DISPLAY', 'wayland-1')}"
+    dl = f"{HOME}/Downloads"
+    env = dict(os.environ, LOCKDOWN_DOWNLOADS="1", DBUS_SESSION_BUS_ADDRESS="disabled:")  # no bus: own instance
+    subprocess.Popen(["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
+                      "--tmpfs", HOME, "--bind", dl, dl, "--tmpfs", r, "--bind", wl, wl, "--chdir", dl,
+                      "/usr/bin/strata", dl], env=env, start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def hide_jail():
     try: shown = [m["specialWorkspace"]["name"] for m in json.loads(run("hyprctl", "-j", "monitors").stdout)]
     except Exception: return
@@ -214,8 +235,9 @@ def session_tick(s):
         a = c["address"]
         if a in f["known"] or a in f["jailed"]: continue
         if not c["class"]: continue  # still mapping; judge it once it has a class
-        if c["class"] in f["classes"] or c["class"] in ALWAYS_OK:
-            f["known"].append(a); continue  # another window of an allowed program: fine
+        if c["class"] in f["classes"] or c["class"] in ALWAYS_OK or (c["class"] == FILES and downloads_only(c["pid"])):
+            f["known"].append(a); continue  # another window of an allowed program (or Downloads-only files): fine
+        if c["class"] == FILES: open_downloads()  # Super+Shift+F: swap in the Downloads-only one
         # A program that wasn't part of the session: lock it away until the end (not closed, nothing lost).
         f["jailed"][a] = c["workspace"]["id"]
         focus_addr(a); hl('hl.dispatch(hl.dsp.window.move({ workspace = "special:focusjail" }))')
@@ -412,12 +434,14 @@ def ask_join(t, frm):
 
 
 def listen():
+    since = "1m"  # after a drop, replay what was missed (ntfy keeps 12h)
     while True:
         try:
-            with urllib.request.urlopen(f"https://ntfy.sh/{TOPIC}/json", timeout=90) as stream:
+            with urllib.request.urlopen(f"https://ntfy.sh/{TOPIC}/json?since={since}", timeout=90) as stream:
                 for line in stream:
                     m = json.loads(line)
                     if m.get("event") != "message": continue
+                    since = m.get("id", since)
                     p = m.get("message", "").split()
                     if len(p) != 3 or p[0] != "LOCK" or p[2] == DEVICE: continue
                     t = int(p[1])
