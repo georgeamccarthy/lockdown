@@ -192,6 +192,11 @@ def start_session(ws_ids, end):
     start(end, keys=False, session=session)
 
 
+# System dialogs that allowed apps need (file pickers, auth prompts): never jailed.
+ALWAYS_OK = {"xdg-desktop-portal-gtk", "xdg-desktop-portal-gnome", "org.freedesktop.impl.portal.desktop.kde",
+             "hyprpolkitagent", "polkit-gnome-authentication-agent-1", "org.kde.polkit-kde-authentication-agent-1"}
+
+
 def hide_jail():
     try: shown = [m["specialWorkspace"]["name"] for m in json.loads(run("hyprctl", "-j", "monitors").stdout)]
     except Exception: return
@@ -208,7 +213,8 @@ def session_tick(s):
     for c in wins:
         a = c["address"]
         if a in f["known"] or a in f["jailed"]: continue
-        if c["class"] in f["classes"]:
+        if not c["class"]: continue  # still mapping; judge it once it has a class
+        if c["class"] in f["classes"] or c["class"] in ALWAYS_OK:
             f["known"].append(a); continue  # another window of an allowed program: fine
         # A program that wasn't part of the session: lock it away until the end (not closed, nothing lost).
         f["jailed"][a] = c["workspace"]["id"]
@@ -219,10 +225,15 @@ def session_tick(s):
     f["jailed"] = {a: w for a, w in f["jailed"].items() if a in addrs}
     hide_jail()
     w = active_window()
-    if w.get("address") and w["workspace"]["id"] in f["ws"]:
+    wsname = (w.get("workspace") or {}).get("name", "")
+    if wsname.startswith("special:"):
+        # Scratchpad etc. would be a side door to other programs: close it.
+        hl(f'hl.dispatch(hl.dsp.workspace.toggle_special({lua_str(wsname[8:])}))')
+    elif w.get("address") and w["workspace"]["id"] in f["ws"]:
         f["last_ok"] = w["address"]
-    elif active_ws() not in f["ws"] and f.get("last_ok") in addrs:
-        focus_addr(f["last_ok"])  # wandered to another workspace: back you go
+    if active_ws() not in f["ws"]:
+        # Wandered to another workspace: back to the focus workspace.
+        hl(f'hl.dispatch(hl.dsp.focus({{ workspace = {lua_str(str(f["ws"][0]))} }}))')
     return s
 
 

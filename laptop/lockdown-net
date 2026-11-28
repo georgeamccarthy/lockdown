@@ -39,7 +39,7 @@ NFT
     install -d -m755 /etc/chromium/policies/managed
     jq -n --argjson allow "$entries" '{
       URLBlocklist: ["*", "chrome://*", "helium://*", "view-source:*", "devtools://*"],
-      URLAllowlist: $allow,
+      URLAllowlist: ($allow + ["chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai"]),
       DeveloperToolsAvailability: 2,
       IncognitoModeAvailability: 1,
       BrowserGuestModeEnabled: false
