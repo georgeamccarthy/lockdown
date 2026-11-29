@@ -18,6 +18,16 @@ say() {  # notify every graphical user session
   done
 }
 
+# No working RTC here: at boot the clock resumes from the last shutdown time (often bedtime itself)
+# until NTP syncs. So don't act on an unsynced clock, unless it stays unsynced past 10 min of
+# uptime (offline), in which case trust it rather than leave an easy way round bedtime.
+synced() { [[ -e /run/systemd/timesync/synchronized ]] || [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]]; }
+uptime_s=$(cut -d. -f1 /proc/uptime)
+if [[ -z ${NOW:-} ]] && ! synced && (( uptime_s < 600 )); then
+  [[ ${DRY:-} ]] && echo "clock not synced yet (uptime ${uptime_s}s), skipping"
+  exit 0
+fi
+
 if (( inside )); then
   [[ ${DRY:-} ]] && { echo "would power off"; exit 0; }
   say "Bedtime ($START–$END). Powering off."; sleep 5; systemctl poweroff
