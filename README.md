@@ -6,7 +6,6 @@ Personal focus lockdowns for my Omarchy laptop (Hyprland, Asahi) and Pixel phone
 - `laptop/lockdown-net`: root helper for the nftables block (passwordless via `/etc/sudoers.d/lockdown`).
 - `laptop/helium-browser-shim`: installed as `/usr/local/bin/helium-browser`; holds browser opens during a lockdown.
 - `laptop/lockdown-bedtime` + `.service`/`.timer`: root timer that powers the laptop off in the bedtime window.
-- `laptop/lockdown-rtc-save.service`: writes the system clock to the hardware RTC (macsmc-rtc) at shutdown, so the clock is right at boot before NTP syncs.
 - `laptop/helium_tabs.py`: reads the open Helium tabs from its SNSS session file (for focus sessions).
 - `android/`: the phone app. Accessibility-service blocker (Phone/Messages/Clock/keyboards only), bedtime schedule, ntfy sync.
 
