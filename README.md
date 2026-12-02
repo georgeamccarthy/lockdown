@@ -2,7 +2,7 @@
 
 Personal focus lockdowns for my Omarchy laptop (Hyprland, Asahi) and Pixel phone, kept in sync. Not meant for anyone else's machines.
 
-- `laptop/lockdown`: CLI, picker and `lockdown daemon` (systemd user service). Modes: **Focus session** (only the chosen workspaces' programs + open Helium tabs, via a root Chromium URL policy; other new windows jailed), **This video** (follow the browser's MPRIS session, input captured until it ends), **Focus** (timed, current window, no keybindings), **Internet block** (nftables allowlist), **Focus + internet**.
+- `laptop/lockdown`: CLI, picker and `lockdown daemon` (systemd user service). Modes: **Focus session** (only the chosen workspaces' programs + open Helium tabs, via a root Chromium URL policy; other new windows jailed), **Focus** (timed, current window, no keybindings), **Internet block** (nftables allowlist), **Focus + internet**.
 - `laptop/lockdown-net`: root helper for the nftables block (passwordless via `/etc/sudoers.d/lockdown`).
 - `laptop/helium-browser-shim`: installed as `/usr/local/bin/helium-browser`; holds browser opens during a lockdown.
 - `laptop/lockdown-bedtime` + `.service`/`.timer`: root timer that powers the laptop off in the bedtime window.

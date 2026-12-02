@@ -2,7 +2,6 @@
 """lockdown — focus lockdowns for this laptop, synced with the phone.
 
   lockdown                 open the picker (what the Lockdown menu entry runs)
-  lockdown video           lock to the video playing in the browser until it finishes
   lockdown focus <min>     lock the current window (no keybindings)
   lockdown net <min>       block the internet except ~/.config/lockdown/allow.txt
   lockdown both <min>      focus + net
@@ -23,9 +22,9 @@ FOCUS_LIST = os.path.expanduser("~/.local/state/lockdown/focus-urls.list")
 QUEUE = os.path.expanduser("~/.local/state/lockdown/held.jsonl")  # browser opens held until the lockdown ends
 LOG = os.path.expanduser("~/.local/state/lockdown/log.jsonl")  # what was allowed/blocked and why (for debugging)
 
-# State: {"end": epoch (estimate for videos), "keys": bool, "net": bool, "cap": hard stop,
+# State: {"end": epoch, "keys": bool, "net": bool,
 #         "session": {"ws", "classes", "known", "jailed": {addr: ws}, "last_ok"} for focus sessions,
-#         "win": locked window address, "video": {"player", "title", "len", "max"} | absent}
+#         "win": locked window address}
 
 
 def state():
@@ -38,9 +37,7 @@ def save(s):
     tmp = STATE + ".tmp"; json.dump(s, open(tmp, "w")); os.replace(tmp, STATE)
 
 
-def active(s):
-    if s.get("video"): return s.get("end", 0) > 0 and time.time() < s.get("cap", 0)
-    return s.get("end", 0) > time.time()
+def active(s): return time.time() < s.get("end", 0)
 
 
 def log(event, **kw):
@@ -61,35 +58,13 @@ def lua_str(x): return json.dumps(x)  # device names are data: quote them, never
 
 # ---- input locking ----
 
-def keys_lock(video=False):
-    if video:
-        # catchall swallows every key; only play/pause and volume get through.
-        hl('hl.define_submap("lockdown-video", function()'
-           ' hl.bind("catchall", hl.dsp.no_op())'
-           ' hl.bind("SPACE", hl.dsp.exec_cmd("playerctl -p chromium play-pause"))'
-           ' hl.bind("XF86AudioPlay", hl.dsp.exec_cmd("playerctl -p chromium play-pause"))'
-           ' hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"))'
-           ' hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"))'
-           ' hl.bind("XF86AudioMute", hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"))'
-           ' end)')
-        hl('hl.dispatch(hl.dsp.submap("lockdown-video"))')
-    else:
-        # An empty submap swallows every keybinding, so no app/workspace switching.
-        hl('hl.define_submap("lockdown", function() hl.bind("F24", hl.dsp.exec_cmd("true")) end)')
-        hl('hl.dispatch(hl.dsp.submap("lockdown"))')
+def keys_lock():
+    # An empty submap swallows every keybinding, so no app/workspace switching.
+    hl('hl.define_submap("lockdown", function() hl.bind("F24", hl.dsp.exec_cmd("true")) end)')
+    hl('hl.dispatch(hl.dsp.submap("lockdown"))')
 
 
 def keys_unlock(): hl('hl.dispatch(hl.dsp.submap("reset"))')
-
-
-def mice():
-    try: return [m["name"] for m in json.loads(run("hyprctl", "-j", "devices").stdout)["mice"]]
-    except Exception: return []
-
-
-def mice_enabled(on):
-    for name in mice():
-        hl(f'hl.device({{ name = {lua_str(name)}, enabled = {"true" if on else "false"} }})')
 
 
 def net_on(): run("sudo", "-n", "/usr/local/bin/lockdown-net", "on", ALLOW)
@@ -112,55 +87,24 @@ def post(msg):
     except Exception as e: print("ntfy post failed:", e, file=sys.stderr)
 
 
-# ---- browser video via MPRIS ----
-
-def players():
-    """[{player, status, title, pos, len}] for browser media sessions."""
-    fmt = "{{playerInstance}}\t{{status}}\t{{position}}\t{{mpris:length}}\t{{xesam:title}}"
-    out = []
-    for line in run("playerctl", "-a", "metadata", "--format", fmt).stdout.splitlines():
-        p = line.split("\t")
-        if len(p) == 5 and p[0].startswith("chromium") and p[3].isdigit():
-            out.append({"player": p[0], "status": p[1], "pos": int(p[2] or 0) / 1e6,
-                        "len": int(p[3]) / 1e6, "title": p[4]})
-    return out
-
-
-def player(name):
-    return next((p for p in players() if p["player"] == name), None)
-
-
-def start_video():
-    ps = players()
-    p = next((x for x in ps if x["status"] == "Playing"), None) or (ps[0] if len(ps) == 1 else None)
-    if not p or p["len"] <= 0:
-        notify("Lockdown", "Start the YouTube video playing in the browser first."); return
-    left = p["len"] - p["pos"]
-    end = int(time.time() + left + 20)
-    start(end, keys=True, video={"player": p["player"], "title": p["title"], "len": p["len"], "max": p["pos"]},
-          cap=end + 2 * left + 600)
-
-
 # ---- starting ----
 
-def start(end, keys=True, net=False, video=None, cap=None, broadcast=True, session=None):
+def start(end, keys=True, net=False, broadcast=True, session=None):
     if active(state()):
         notify("Lockdown", "A lockdown is already running."); return
-    save({"end": end, "keys": keys, "net": net, "video": video, "cap": cap or end, "session": session,
+    save({"end": end, "keys": keys, "net": net, "session": session,
           "win": active_window().get("address") if keys else None})
     if session: run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-on", FOCUS_LIST); workspace_keys(False)
     if keys: fullscreen()
-    if video: keys_lock(video=True); mice_enabled(False)
-    elif keys: keys_lock()
+    if keys: keys_lock()
     if net: net_on()
     if session:
         n = sum(1 for _ in open(FOCUS_LIST))
         notify("Focus session", f"Until {hhmm(end)}: {', '.join(c.split('.')[-1] for c in session['classes'])} and {n} allowed pages.")
-    elif video: notify("Lockdown", f"Locked until “{video['title']}” finishes (~{hhmm(end)}). Space pauses.")
     else:
         what = " + ".join(x for x, on in (("keys", keys), ("internet", net)) if on)
         notify("Lockdown", f"{what}: locked until {hhmm(end)}")
-    log("start", end=hhmm(end), keys=keys, net=net, video=(video or {}).get("title"),
+    log("start", end=hhmm(end), keys=keys, net=net,
         session=session and {"ws": session["ws"], "classes": session["classes"]})
     if broadcast: post(f"LOCK {end} {DEVICE}")
 
@@ -172,8 +116,11 @@ def clients():
     except Exception: return []
 
 
+def ws_id(c): return (c.get("workspace") or {}).get("id")  # None for named workspaces (no numeric id)
+
+
 def active_ws():
-    try: return json.loads(run("hyprctl", "-j", "activeworkspace").stdout)["id"]
+    try: return json.loads(run("hyprctl", "-j", "activeworkspace").stdout).get("id")
     except Exception: return None
 
 
@@ -188,7 +135,7 @@ def url_entry(url):
 
 def start_session(ws_ids, end):
     wins = clients()
-    classes = sorted({c["class"] for c in wins if c["workspace"]["id"] in ws_ids})
+    classes = sorted({c["class"] for c in wins if ws_id(c) in ws_ids})
     if not classes:
         notify("Lockdown", "No windows on that workspace."); return
     allow = []
@@ -198,7 +145,7 @@ def start_session(ws_ids, end):
     except FileNotFoundError: pass
     os.makedirs(os.path.dirname(FOCUS_LIST), exist_ok=True)
     open(FOCUS_LIST, "w").write("\n".join(dict.fromkeys(allow)) + "\n")
-    ok = next((c["address"] for c in wins if c["workspace"]["id"] in ws_ids), None)
+    ok = next((c["address"] for c in wins if ws_id(c) in ws_ids), None)
     session = {"ws": ws_ids, "classes": classes, "known": [c["address"] for c in wins], "jailed": {}, "last_ok": ok}
     start(end, keys=False, session=session)
 
@@ -263,7 +210,7 @@ def session_tick(s):
         log("jail", why="not part of session", **info)
         if c["class"] == FILES: open_downloads(); log("open-downloads")  # Super+Shift+F: swap in the Downloads-only one
         # A program that wasn't part of the session: lock it away until the end (not closed, nothing lost).
-        f["jailed"][a] = c["workspace"]["id"]
+        f["jailed"][a] = ws_id(c) or (c.get("workspace") or {}).get("name")
         focus_addr(a); hl('hl.dispatch(hl.dsp.window.move({ workspace = "special:focusjail" }))')
         hide_jail()
         if f.get("last_ok"): focus_addr(f["last_ok"])
@@ -276,7 +223,7 @@ def session_tick(s):
         # Scratchpad etc. would be a side door to other programs: close it.
         log("close-special", ws=wsname, cls=w.get("class"))
         hl(f'hl.dispatch(hl.dsp.workspace.toggle_special({lua_str(wsname[8:])}))')
-    elif w.get("address") and w["workspace"]["id"] in f["ws"]:
+    elif w.get("address") and ws_id(w) in f["ws"]:
         f["last_ok"] = w["address"]
     if active_ws() not in f["ws"]:
         # Wandered to another workspace: back to the focus workspace.
@@ -317,11 +264,13 @@ def end_session(s):
 def pick_workspaces():
     """This workspace, optionally plus others."""
     chosen = [active_ws()]
+    if chosen[0] is None:
+        notify("Lockdown", "Focus sessions need a numbered workspace; switch to one first."); return None
     while True:
         others = {}
         for c in clients():
-            wid = c["workspace"]["id"]
-            if wid > 0 and wid not in chosen: others.setdefault(wid, []).append(c["class"].split(".")[-1])
+            wid = ws_id(c)
+            if wid and wid > 0 and wid not in chosen: others.setdefault(wid, []).append(c["class"].split(".")[-1])
         opts = [f"󰐊\tStart\tWorkspaces {', '.join(map(str, chosen))}"]
         opts += [f"󰐕\tAdd workspace {w}\t{', '.join(sorted(set(n)))}" for w, n in sorted(others.items())]
         c = pick("Focus session", *opts)
@@ -382,15 +331,11 @@ def picker():
         notify("Lockdown", status()); return
     mode = pick("Lockdown",
                 "󰄉\tFocus session\tOnly this workspace's programs and open tabs",
-                "󰗃\tThis video\tStay on the playing video until it finishes",
                 "󰈈\tFocus\tStay on the current window",
                 "󰖪\tInternet block\tOnly Claude + allowlist",
                 "󰒃\tFocus + internet block\tBoth")
     if not mode: return
     mode = mode.split("\t")[0]
-    if mode == "This video":
-        time.sleep(0.3)  # let focus return to the browser after the menu closes
-        start_video(); return
     ws = None
     if mode == "Focus session":
         ws = pick_workspaces()
@@ -409,9 +354,6 @@ def picker():
 def status():
     s = state()
     if not active(s): return "Not locked"
-    if s.get("video"):
-        v = s["video"]
-        return f"Video lockdown: “{v['title']}”, {int(v['max'] // 60)} of {int(v['len'] // 60)} min, ends ~{hhmm(s['end'])}"
     if s.get("session"):
         return f"Focus session on workspace {', '.join(map(str, s['session']['ws']))} until {hhmm(s['end'])}, {int((s['end'] - time.time()) // 60)} min left"
     parts = [x for x, on in (("keys", s.get("keys")), ("internet", s.get("net"))) if on]
@@ -420,55 +362,22 @@ def status():
 
 # ---- daemon ----
 
-def track_video(s):
-    """Follow the browser's media session; the lock ends when the video reaches its end."""
-    v = s["video"]
-    p = player(v["player"])
-    done = v["max"] >= v["len"] - 20
-    if not p:
-        # Media session gone. Fine at the end; if it stays gone mid-video the browser died.
-        v["gone"] = v.get("gone", 0) + 1
-        if done or v["gone"] > 60:
-            if not done: notify("Lockdown", "The video stopped (browser closed?), so the lockdown ended.")
-            s["end"] = 0
-        return s
-    v["gone"] = 0
-    if p["title"] != v["title"] or abs(p["len"] - v["len"]) > 2:
-        # Something else is playing: autoplay after the end, or an ad mid-video (just wait it out).
-        if done: s["end"] = 0
-        return s
-    if p["pos"] >= v["len"] - 1.5 or (p["status"] == "Stopped" and done):
-        s["end"] = 0; return s
-    if p["pos"] > v["max"] + 5:  # skipped ahead somehow: put it back
-        run("playerctl", "-p", v["player"], "position", str(v["max"])); return s
-    v["max"] = max(v["max"], p["pos"])
-    est = int(time.time() + (v["len"] - v["max"]) + 20)
-    if abs(est - s["end"]) > 30:  # pauses shifted the finish time: tell the phone
-        s["end"] = est; post(f"END {est} {DEVICE}")
-    return s
-
-
 def enforce():
-    was, last_net, last_mice = None, 0, 0
+    was, last_net = None, 0
     while True:
         s = state()
         if active(s):
-            want = "lockdown-video" if s.get("video") else "lockdown" if s.get("keys") else None
-            if want and submap() != want: keys_lock(video=bool(s.get("video")))
-            if want: keep_window(s)
-            if s.get("video") and time.time() - last_mice > 5:
-                mice_enabled(False); last_mice = time.time()  # catches newly connected mice
+            if s.get("keys"):
+                if submap() != "lockdown": keys_lock()
+                keep_window(s)
             if s.get("net") and time.time() - last_net > 120:
                 net_on(); last_net = time.time()  # re-resolve allowlist IPs
             if s.get("session"):
                 s = session_tick(s); save(s)
-            if s.get("video"):
-                s = track_video(s); save(s)
-                if not active(s): post(f"END {int(time.time())} {DEVICE}")
             was = s
         elif was is not None or submap().startswith("lockdown"):
             if (was or {}).get("session"): end_session(was)
-            keys_unlock(); mice_enabled(True); net_off(); last_net = 0
+            keys_unlock(); net_off(); last_net = 0
             if was is not None: log("end"); notify("Lockdown over", "Everything's unlocked.")
             release_held()
             save({"end": 0}); was = None
@@ -507,11 +416,10 @@ def main():
     if cmd == "menu": picker()
     elif cmd == "daemon":
         if not active(state()):
-            net_off(); mice_enabled(True); run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-off")
+            net_off(); run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-off")
         threading.Thread(target=listen, daemon=True).start(); enforce()
     elif cmd == "status": print(status())
     elif cmd == "hold": sys.exit(hold(a[1:]))
-    elif cmd == "video": start_video()
     elif cmd == "focus" and len(a) > 1: start(mins(), keys=True)
     elif cmd == "net" and len(a) > 1: start(mins(), keys=False, net=True)
     elif cmd == "both" and len(a) > 1: start(mins(), keys=True, net=True)
