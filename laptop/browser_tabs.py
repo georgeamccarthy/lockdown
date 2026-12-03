@@ -1,7 +1,5 @@
-"""Read the URLs of the tabs currently open in Helium from its SNSS session file."""
-import glob, os, struct
-
-PROFILE = os.path.expanduser("~/.config/net.imput.helium/Default")
+"""Read the URLs of the tabs open in a Chromium-based browser (Chromium, Helium) from its SNSS session file."""
+import glob, os, struct, sys
 SET_TAB_WINDOW, UPDATE_NAV, SET_SELECTED_NAV, TAB_CLOSED, WINDOW_CLOSED = 0, 6, 7, 16, 17
 
 
@@ -11,8 +9,9 @@ def _string(b, o):
     return s, o
 
 
-def open_tabs():
-    files = sorted(glob.glob(f"{PROFILE}/Sessions/Session_*"), key=os.path.getmtime)
+def open_tabs(profile):
+    """profile: the browser profile directory, e.g. ~/.config/chromium/Default."""
+    files = sorted(glob.glob(f"{profile}/Sessions/Session_*"), key=os.path.getmtime)
     if not files: return []
     data = open(files[-1], "rb").read()
     if data[:4] != b"SNSS": return []
@@ -47,4 +46,4 @@ def open_tabs():
 
 
 if __name__ == "__main__":
-    for u in open_tabs(): print(u)
+    for u in open_tabs(os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else "~/.config/chromium/Default")): print(u)

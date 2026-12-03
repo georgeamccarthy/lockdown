@@ -1,15 +1,23 @@
+import java.util.Properties
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
-// Bedtime window shared with the laptop (my-configs-omarchy/lockdown/bedtime.conf).
-val bed = file(System.getProperty("user.home") + "/my-configs-omarchy/lockdown/bedtime.conf").readLines()
-    .mapNotNull { Regex("^(START|END)=(\\d\\d:\\d\\d)").find(it)?.groupValues }.associate { it[1] to it[2] }
+
+// Release signing, only if configured: keystore.properties next to this file (gitignored) with
+// storeFile, storePassword, keyAlias, keyPassword. Without it, build the debug APK (./gradlew assembleDebug).
+val keystore = rootProject.file("keystore.properties").takeIf { it.exists() }?.let { f ->
+    Properties().apply { f.inputStream().use { load(it) } }
+}
 
 android {
     namespace = "dev.georgeamccarthy.lockdown"
     compileSdk = 36
-    defaultConfig { applicationId = "dev.georgeamccarthy.lockdown"; minSdk = 33; targetSdk = 36; versionCode = 2; versionName = "1.1"
-        buildConfigField("String", "BED_START", "\"${bed.getValue("START")}\"")
-        buildConfigField("String", "BED_END", "\"${bed.getValue("END")}\"") }
-    buildFeatures { buildConfig = true }
+    defaultConfig { applicationId = "dev.georgeamccarthy.lockdown"; minSdk = 33; targetSdk = 36; versionCode = 3; versionName = "1.0.0" }
+    signingConfigs {
+        if (keystore != null) create("release") {
+            storeFile = file(keystore.getProperty("storeFile")); storePassword = keystore.getProperty("storePassword")
+            keyAlias = keystore.getProperty("keyAlias"); keyPassword = keystore.getProperty("keyPassword")
+        }
+    }
+    buildTypes { release { isMinifyEnabled = false; if (keystore != null) signingConfig = signingConfigs.getByName("release") } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
 }
 kotlin { jvmToolchain(21) }

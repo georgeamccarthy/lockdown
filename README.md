@@ -1,12 +1,92 @@
-# lockdown
+# Lockdown
 
-Personal focus lockdowns for my Omarchy laptop (Hyprland, Asahi) and Pixel phone, kept in sync. Not meant for anyone else's machines.
+Concentration software for [Omarchy](https://omarchy.org) laptops and Android phones. Start a lockdown on either device and the other one locks too. There's no early exit: once it's running, you wait it out.
 
-- `laptop/lockdown`: CLI, picker and `lockdown daemon` (systemd user service). Modes: **Focus session** (only the chosen workspaces' programs + open Helium tabs, via a root Chromium URL policy; other new windows jailed), **Focus** (timed, current window, no keybindings), **Internet block** (nftables allowlist), **Focus + internet**.
-- `laptop/lockdown-net`: root helper for the nftables block (passwordless via `/etc/sudoers.d/lockdown`).
-- `laptop/helium-browser-shim`: installed as `/usr/local/bin/helium-browser`; holds browser opens during a lockdown.
-- `laptop/lockdown-bedtime` + `.service`/`.timer`: root timer that powers the laptop off in the bedtime window.
-- `laptop/helium_tabs.py`: reads the open Helium tabs from its SNSS session file (for focus sessions).
-- `android/`: the phone app. Accessibility-service blocker (Phone/Messages/Clock/keyboards only), bedtime schedule, ntfy sync.
+## What it does
 
-Configs (allowlist, bedtime times, menu entry, systemd unit) and the full write-up live in `~/my-configs-omarchy` (see its README "Lockdown" section).
+**On the laptop** (pick from the launcher, the bar icon or `lockdown`):
+
+- **Focus session**: choose one or more workspaces and a time. Only the programs on those workspaces and the browser tabs you have open stay usable. New windows of anything else are moved out of sight until the session ends (not closed, so nothing is lost). Workspace switching is turned off, and the browser can only open the sites you had open (plus `focus-allow.txt`).
+- **Focus**: the current window goes fullscreen and every keybinding is off until the time is up.
+- **Internet block**: all outgoing traffic is dropped except your LAN, Tailscale, DNS and the hosts in `allow.txt`. The keyboard stays usable.
+- **Focus + internet block**: both.
+- **Bedtime** (optional): the laptop powers off every night inside a window you choose, with warnings 15, 5 and 1 minute before.
+
+Links other apps try to open during a lockdown are held and opened when it ends, so nothing can pull you out of the locked window.
+
+**On the phone**: a black lock screen with a countdown. Only your Phone, Messages and Clock apps and your keyboards work; anything else bounces back to the lock screen and the notification shade is closed (so Settings is out of reach). Bedtime applies to the phone too. Starting a lockdown on the phone locks the laptop, and the other way round.
+
+## Requirements
+
+- Laptop: Omarchy (Hyprland 0.57 or later, with its Lua `hyprctl eval`), `python3`, `jq`, `nftables`. Optional: `qrencode` (pairing QR code), `bubblewrap` (the Downloads-only file manager in focus sessions).
+- Browser site limits work with **Chromium** (Omarchy's default) and **Helium**.
+- Phone: Android 13 or later.
+
+## Install
+
+### Laptop
+
+```bash
+git clone https://github.com/georgeamccarthy/lockdown ~/.local/share/lockdown-src
+cd ~/.local/share/lockdown-src
+./install.sh
+```
+
+The installer links the `lockdown` command to the checkout, installs a small root helper (with a sudoers rule so lockdowns can start without a password), a systemd user service, a launcher entry and the bar icon, and offers to set up bedtime. Re-run it after a `git pull` to update. `./uninstall.sh` removes everything.
+
+To add Lockdown to the Omarchy menu, add this line to `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
+
+```jsonc
+"lockdown": {"icon":"󰌾","label":"Lockdown","action":"$HOME/.local/bin/lockdown","aliases":["lockdown","focus"],"description":"Focus session, lock a window, or block the internet"},
+```
+
+### Phone
+
+1. Download `lockdown.apk` from the [latest release](https://github.com/georgeamccarthy/lockdown/releases/latest) and install it.
+2. Open it and turn the blocker on under Accessibility. Android hides that switch for sideloaded apps at first: if it's greyed out, go to **App info → ⋮ → Allow restricted settings**, then try again.
+3. Allow notifications and let it ignore battery optimisation (so the sync connection survives doze).
+4. On the laptop run `lockdown pair` and scan the QR code with the phone's camera (or paste the link into the app).
+
+The phone works on its own too: skip pairing and set a bedtime in the app.
+
+## Use
+
+```
+lockdown                 open the picker
+lockdown session <min>   focus session on the current workspace
+lockdown focus <min>     lock the current window
+lockdown net <min>       block the internet
+lockdown both <min>      focus + internet block
+lockdown status          what's locked and for how long
+lockdown pair            QR code for the phone app
+```
+
+## Configuration
+
+Everything lives in `~/.config/lockdown/`:
+
+| File | What it's for |
+| --- | --- |
+| `config.json` | `topic` (the private sync channel, generated at install), `server` (ntfy server), `browser` (`chromium` or `helium`), `file_manager` (`nautilus` or `strata`) |
+| `allow.txt` | Hosts, IPs or CIDR ranges reachable during an internet block |
+| `focus-allow.txt` | Sites always allowed in a focus session (host for a whole site, host/path for one page) |
+
+Bedtime: `./install.sh --bedtime 23:30-06:30` (laptop), and re-run `lockdown pair` on the phone or edit it in the app. Restart the service after editing `config.json`: `systemctl --user restart lockdown`.
+
+## How it works
+
+- **Keybindings off**: an empty Hyprland submap swallows every binding. The `lockdown daemon` user service re-enters it if anything drops it, keeps the locked window focused and fullscreen, and lifts everything at the end.
+- **Focus sessions**: the allowed sites are read from the browser's session file and written as a Chromium managed policy (`/etc/chromium/policies/managed/lockdown-focus.json`) that blocks everything else, plus `chrome://` pages, devtools and incognito. Workspace keys are unbound for the session and restored with `hyprctl reload`. Other programs' windows go to a hidden special workspace.
+- **Internet block**: an `nftables` table (`inet lockdown`) that rejects outgoing traffic except the allowlist, re-resolved every 2 minutes.
+- **Root helper**: `/usr/local/bin/lockdown-net` is the only thing that runs as root. It takes its lists on stdin, accepts only hostname/IP/URL-shaped lines, and never reads a file it's given.
+- **Sync**: plain-text messages (`LOCK <end-time> <device>`) on a [ntfy](https://ntfy.sh) topic. Both sides reconnect with the last message they saw, so a lockdown sent while one was offline still arrives. The topic name is the only secret: keep the `lockdown pair` link private, since anyone who has it can lock your devices (they can't unlock them or read anything). To use your own ntfy server, set `server` in `config.json` and pair again.
+- **Phone**: an Accessibility Service watches which app is in front and returns to the lock screen when it isn't allowed. A foreground service holds the sync connection, and the lock survives reboots.
+- State and a debug log are in `~/.local/state/lockdown/` (`log.jsonl` records every window allowed or moved away and why).
+
+## Limits
+
+This is a commitment device, not security against a determined user. On the laptop: root (or a text console via Ctrl+Alt+F-keys) gets out, and in plain Focus mode browser tabs are still clickable (use a focus session to limit sites). On the phone: safe mode, adb, or turning the blocker off before a lockdown starts gets round it.
+
+## Licence
+
+MIT

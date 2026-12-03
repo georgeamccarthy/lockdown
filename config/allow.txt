@@ -1,0 +1,8 @@
+# Reachable during an internet block, one per line: a hostname (resolved every 2 minutes), an IP or a CIDR range.
+# Loopback, your LAN, Tailscale and DNS always work. The sync server (ntfy.sh) is added automatically.
+claude.ai
+claude.com
+anthropic.com
+api.anthropic.com
+# Anthropic's API range
+160.79.104.0/23

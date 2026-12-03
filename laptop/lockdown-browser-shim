@@ -1,0 +1,8 @@
+#!/bin/bash
+# Installed as /usr/local/bin/<browser> (ahead of /usr/bin on PATH) by install.sh, with REAL set to the real binary.
+# During a lockdown, links and files other programs try to open are held and opened when it ends.
+REAL=/usr/bin/helium-browser
+if (( $# > 0 )) && [[ -x $HOME/.local/bin/lockdown ]] && "$HOME/.local/bin/lockdown" hold "$@"; then
+  exit 0
+fi
+exec "$REAL" "$@"

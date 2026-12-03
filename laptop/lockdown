@@ -1,26 +1,58 @@
 #!/usr/bin/env python3
-"""lockdown — focus lockdowns for this laptop, synced with the phone.
+"""lockdown — focus lockdowns for Omarchy, synced with an Android phone.
 
   lockdown                 open the picker (what the Lockdown menu entry runs)
   lockdown focus <min>     lock the current window (no keybindings)
   lockdown net <min>       block the internet except ~/.config/lockdown/allow.txt
   lockdown both <min>      focus + net
-  lockdown session <min>   focus session: only this workspace's programs + open Helium tabs
+  lockdown session <min>   focus session: only this workspace's programs + open browser tabs
   lockdown status          show what's locked
+  lockdown pair            show the QR code that links the phone app to this laptop
   lockdown daemon          (systemd) enforce locks, sync with the phone over ntfy
+
+Settings: ~/.config/lockdown/config.json (see config.example.json).
 """
 import itertools, json, os, subprocess, sys, threading, time, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import helium_tabs
+import browser_tabs
 
-TOPIC = "lockdown-c3a976b99723272032c7774a"
-DEVICE = "laptop"
+CONFIG = os.path.expanduser("~/.config/lockdown/config.json")
 STATE = os.path.expanduser("~/.local/state/lockdown/state.json")
 ALLOW = os.path.expanduser("~/.config/lockdown/allow.txt")
 FOCUS_ALLOW = os.path.expanduser("~/.config/lockdown/focus-allow.txt")
 FOCUS_LIST = os.path.expanduser("~/.local/state/lockdown/focus-urls.list")
 QUEUE = os.path.expanduser("~/.local/state/lockdown/held.jsonl")  # browser opens held until the lockdown ends
 LOG = os.path.expanduser("~/.local/state/lockdown/log.jsonl")  # what was allowed/blocked and why (for debugging)
+BEDTIME = "/etc/lockdown/bedtime.conf"
+NET = "/usr/local/bin/lockdown-net"
+HOME = os.path.expanduser("~")
+
+# Browsers whose tabs a focus session can read and whose sites it can limit (Chromium managed policy).
+BROWSERS = {
+    "helium": {"bin": "/usr/bin/helium-browser", "profile": "~/.config/net.imput.helium/Default", "class": "helium"},
+    "chromium": {"bin": "/usr/bin/chromium", "profile": "~/.config/chromium/Default", "class": "chromium"},
+}
+# File managers: allowed as the browser's Save/Open dialog, and offered as a Downloads-only window in focus sessions.
+FILE_MANAGERS = {
+    "strata": {"bin": "/usr/bin/strata", "class": "io.github.lgse.Strata", "portal_arg": "--portal"},
+    "nautilus": {"bin": "/usr/bin/nautilus", "class": "org.gnome.Nautilus", "portal_arg": None},
+}
+
+
+def load_config():
+    try: c = json.load(open(CONFIG))
+    except FileNotFoundError: c = {}
+    except Exception as e: print(f"lockdown: ignoring unreadable {CONFIG}: {e}", file=sys.stderr); c = {}
+    b = c.get("browser") or next((k for k, v in BROWSERS.items() if os.path.exists(v["bin"])), "chromium")
+    fm = c.get("file_manager") or next((k for k, v in FILE_MANAGERS.items() if os.path.exists(v["bin"])), "nautilus")
+    return {"server": c.get("server", "https://ntfy.sh").rstrip("/"), "topic": c.get("topic"),
+            "device": c.get("device", "laptop"), "browser": BROWSERS.get(b, BROWSERS["chromium"]),
+            "files": FILE_MANAGERS.get(fm, FILE_MANAGERS["nautilus"])}
+
+
+CFG = load_config()
+TOPIC, SERVER, DEVICE = CFG["topic"], CFG["server"], CFG["device"]
+BROWSER, FILES = CFG["browser"], CFG["files"]
 
 # State: {"end": epoch, "keys": bool, "net": bool,
 #         "session": {"ws", "classes", "known", "jailed": {addr: ws}, "last_ok"} for focus sessions,
@@ -67,8 +99,23 @@ def keys_lock():
 def keys_unlock(): hl('hl.dispatch(hl.dsp.submap("reset"))')
 
 
-def net_on(): run("sudo", "-n", "/usr/local/bin/lockdown-net", "on", ALLOW)
-def net_off(): run("sudo", "-n", "/usr/local/bin/lockdown-net", "off")
+def root(*a, data=None):
+    """The root helper reads its input from stdin, never from a path, so it can't be used to read root's files."""
+    return subprocess.run(["sudo", "-n", NET, *a], input=data, capture_output=True, text=True)
+
+
+def read_list(path):
+    try: return [l.strip() for l in open(path) if l.strip() and not l.lstrip().startswith("#")]
+    except FileNotFoundError: return []
+
+
+def net_on():
+    hosts = read_list(ALLOW)
+    if TOPIC: hosts.append(urllib.parse.urlsplit(SERVER).hostname)  # keep phone sync working
+    root("on", data="\n".join(hosts) + "\n")
+
+
+def net_off(): root("off")
 
 
 def active_window():
@@ -83,7 +130,8 @@ def fullscreen():
 
 
 def post(msg):
-    try: urllib.request.urlopen(urllib.request.Request(f"https://ntfy.sh/{TOPIC}", data=msg.encode()), timeout=10)
+    if not TOPIC: return
+    try: urllib.request.urlopen(urllib.request.Request(f"{SERVER}/{TOPIC}", data=msg.encode()), timeout=10)
     except Exception as e: print("ntfy post failed:", e, file=sys.stderr)
 
 
@@ -94,7 +142,7 @@ def start(end, keys=True, net=False, broadcast=True, session=None):
         notify("Lockdown", "A lockdown is already running."); return
     save({"end": end, "keys": keys, "net": net, "session": session,
           "win": active_window().get("address") if keys else None})
-    if session: run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-on", FOCUS_LIST); workspace_keys(False)
+    if session: root("policy-on", data=open(FOCUS_LIST).read()); workspace_keys(False)
     if keys: fullscreen()
     if keys: keys_lock()
     if net: net_on()
@@ -139,10 +187,9 @@ def start_session(ws_ids, end):
     if not classes:
         notify("Lockdown", "No windows on that workspace."); return
     allow = []
-    if any("helium" in c.lower() for c in classes):
-        allow = [e for e in map(url_entry, helium_tabs.open_tabs()) if e]
-    try: allow += [l.strip() for l in open(FOCUS_ALLOW) if l.strip() and not l.startswith("#")]
-    except FileNotFoundError: pass
+    if any(BROWSER["class"] in c.lower() for c in classes):
+        allow = [e for e in map(url_entry, browser_tabs.open_tabs(os.path.expanduser(BROWSER["profile"]))) if e]
+    allow += read_list(FOCUS_ALLOW)
     os.makedirs(os.path.dirname(FOCUS_LIST), exist_ok=True)
     open(FOCUS_LIST, "w").write("\n".join(dict.fromkeys(allow)) + "\n")
     ok = next((c["address"] for c in wins if ws_id(c) in ws_ids), None)
@@ -155,13 +202,10 @@ ALWAYS_OK = {"xdg-desktop-portal-gtk", "xdg-desktop-portal-gnome", "org.freedesk
              "hyprpolkitagent", "polkit-gnome-authentication-agent-1", "org.kde.polkit-kde-authentication-agent-1"}
 
 
-FILES = "io.github.lgse.Strata"
-HOME = os.path.expanduser("~")
-
-
 def file_portal(pid):
-    """Strata running as the FileChooser portal (`strata --portal`): browser Save/Open dialogs."""
-    try: return b"--portal" in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    """The file manager running as the FileChooser portal (e.g. `strata --portal`): browser Save/Open dialogs."""
+    if not FILES["portal_arg"]: return False
+    try: return FILES["portal_arg"].encode() in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
     except OSError: return False
 
 
@@ -172,13 +216,13 @@ def downloads_only(pid):
 
 def open_downloads():
     """The file manager in a sandbox that sees ~/Downloads and nothing else of home (to drag files into Claude)."""
-    if any(c["class"] == FILES and downloads_only(c["pid"]) for c in clients()): return
+    if any(c["class"] == FILES["class"] and downloads_only(c["pid"]) for c in clients()): return
     r = f"/run/user/{os.getuid()}"; wl = f"{r}/{os.environ.get('WAYLAND_DISPLAY', 'wayland-1')}"
     dl = f"{HOME}/Downloads"
     env = dict(os.environ, LOCKDOWN_DOWNLOADS="1", DBUS_SESSION_BUS_ADDRESS="disabled:")  # no bus: own instance
     subprocess.Popen(["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
                       "--tmpfs", HOME, "--bind", dl, dl, "--tmpfs", r, "--bind", wl, wl, "--chdir", dl,
-                      "/usr/bin/strata", dl], env=env, start_new_session=True,
+                      FILES["bin"], dl], env=env, start_new_session=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -201,14 +245,14 @@ def session_tick(s):
         if a in f["known"] or a in f["jailed"]: continue
         if not c["class"]: continue  # still mapping; judge it once it has a class
         why = ("session program" if c["class"] in f["classes"] else "system dialog" if c["class"] in ALWAYS_OK
-               else "file dialog (portal)" if c["class"] == FILES and file_portal(c["pid"])
-               else "downloads-only files" if c["class"] == FILES and downloads_only(c["pid"]) else None)
+               else "file dialog (portal)" if c["class"] == FILES["class"] and file_portal(c["pid"])
+               else "downloads-only files" if c["class"] == FILES["class"] and downloads_only(c["pid"]) else None)
         info = {"class": c["class"], "title": c.get("title", "")[:120], "pid": c["pid"], "addr": a}
         if why:
             log("allow", why=why, **info)
             f["known"].append(a); continue  # another window of an allowed program, a file dialog, etc.: fine
         log("jail", why="not part of session", **info)
-        if c["class"] == FILES: open_downloads(); log("open-downloads")  # Super+Shift+F: swap in the Downloads-only one
+        if c["class"] == FILES["class"]: open_downloads(); log("open-downloads")  # file manager: swap in the Downloads-only one
         # A program that wasn't part of the session: lock it away until the end (not closed, nothing lost).
         f["jailed"][a] = ws_id(c) or (c.get("workspace") or {}).get("name")
         focus_addr(a); hl('hl.dispatch(hl.dsp.window.move({ workspace = "special:focusjail" }))')
@@ -253,7 +297,7 @@ def workspace_keys(on):
 
 def end_session(s):
     workspace_keys(True)
-    run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-off")
+    root("policy-off")
     f = s.get("session") or {}
     for a, ws in f.get("jailed", {}).items():
         focus_addr(a); hl(f'hl.dispatch(hl.dsp.window.move({{ workspace = {lua_str(str(ws))} }}))')
@@ -282,7 +326,7 @@ def pick_workspaces():
 # ---- holding browser opens ----
 
 def hold(args):
-    """Called by the /usr/local/bin/helium-browser shim. Exit 0 = held (don't open now)."""
+    """Called by the browser shim (lockdown-browser-shim). Exit 0 = held (don't open now)."""
     s = state()
     if not (active(s) and s.get("keys")): return 1
     os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
@@ -297,7 +341,7 @@ def release_held():
     except Exception: return
     os.remove(QUEUE)
     for args in items:
-        subprocess.Popen(["/usr/bin/helium-browser", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        subprocess.Popen([BROWSER["bin"], *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
 
 
@@ -332,7 +376,7 @@ def picker():
     mode = pick("Lockdown",
                 "󰄉\tFocus session\tOnly this workspace's programs and open tabs",
                 "󰈈\tFocus\tStay on the current window",
-                "󰖪\tInternet block\tOnly Claude + allowlist",
+                "󰖪\tInternet block\tOnly the allowlist",
                 "󰒃\tFocus + internet block\tBoth")
     if not mode: return
     mode = mode.split("\t")[0]
@@ -358,6 +402,25 @@ def status():
         return f"Focus session on workspace {', '.join(map(str, s['session']['ws']))} until {hhmm(s['end'])}, {int((s['end'] - time.time()) // 60)} min left"
     parts = [x for x, on in (("keys", s.get("keys")), ("internet", s.get("net"))) if on]
     return f"Locked ({', '.join(parts)}) until {hhmm(s['end'])}, {int((s['end'] - time.time()) // 60)} min left"
+
+
+# ---- pairing ----
+
+def bedtime():
+    try: kv = dict(l.strip().split("=", 1) for l in open(BEDTIME) if "=" in l and not l.startswith("#"))
+    except FileNotFoundError: return None
+    return f"{kv['START']}-{kv['END']}" if "START" in kv and "END" in kv else None
+
+
+def pair():
+    if not TOPIC:
+        print(f"No sync topic set. Add one to {CONFIG} (install.sh does this), then run `lockdown pair` again."); return
+    q = {"server": SERVER, "topic": TOPIC}
+    if bedtime(): q["bed"] = bedtime()
+    link = "lockdown://pair?" + urllib.parse.urlencode(q)
+    print("Scan with the phone's camera, or open the Lockdown app and paste this link:\n")
+    if subprocess.run(["qrencode", "-t", "ansiutf8", link]).returncode != 0: print("(install qrencode for a QR code)")
+    print(f"\n{link}\n\nKeep it private: anyone with this link can lock your devices.")
 
 
 # ---- daemon ----
@@ -391,10 +454,11 @@ def ask_join(t, frm):
 
 
 def listen():
+    if not TOPIC: return
     since = "1m"  # after a drop, replay what was missed (ntfy keeps 12h)
     while True:
         try:
-            with urllib.request.urlopen(f"https://ntfy.sh/{TOPIC}/json?since={since}", timeout=90) as stream:
+            with urllib.request.urlopen(f"{SERVER}/{TOPIC}/json?since={since}", timeout=90) as stream:
                 for line in stream:
                     m = json.loads(line)
                     if m.get("event") != "message": continue
@@ -416,9 +480,10 @@ def main():
     if cmd == "menu": picker()
     elif cmd == "daemon":
         if not active(state()):
-            net_off(); run("sudo", "-n", "/usr/local/bin/lockdown-net", "policy-off")
+            net_off(); root("policy-off")
         threading.Thread(target=listen, daemon=True).start(); enforce()
     elif cmd == "status": print(status())
+    elif cmd == "pair": pair()
     elif cmd == "hold": sys.exit(hold(a[1:]))
     elif cmd == "focus" and len(a) > 1: start(mins(), keys=True)
     elif cmd == "net" and len(a) > 1: start(mins(), keys=False, net=True)

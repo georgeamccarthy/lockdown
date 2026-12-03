@@ -1,0 +1,5 @@
+# Always allowed in the browser during a focus session, on top of the tabs you had open.
+# One per line: a host (whole site) or host/path (that page).
+claude.ai
+# sign-in redirects
+accounts.google.com

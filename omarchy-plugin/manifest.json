@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "georgeamccarthy.lockdown",
+  "name": "Lockdown",
+  "version": "1.0.0",
+  "author": "georgeamccarthy",
+  "description": "Lockdown status (lit while locked, no timer); click to start one",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": { "displayName": "Lockdown", "description": "Lockdown status", "category": "Info", "allowMultiple": false }
+}

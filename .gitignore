@@ -5,3 +5,7 @@ android/local.properties
 __pycache__/
 *.pem
 *.crx
+android/keystore.properties
+*.jks
+*.keystore
+android/.kotlin

@@ -1,0 +1,12 @@
+[Unit]
+Description=Lockdown enforcer + phone sync
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/lockdown daemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

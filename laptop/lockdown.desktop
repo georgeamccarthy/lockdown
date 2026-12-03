@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lockdown
+Comment=Focus session, lock a window, or block the internet
+Exec=@BIN@
+Icon=system-lock-screen
+Keywords=focus;block;internet;concentrate;
+Terminal=false
