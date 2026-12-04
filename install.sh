@@ -42,7 +42,7 @@ if [[ ! -e $CONF/config.json ]]; then
   jq -n --arg topic "lockdown-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" --arg b "$browser" --arg f "$files" \
     '{server: "https://ntfy.sh", topic: $topic, device: "laptop", browser: $b, file_manager: $f}' > "$CONF/config.json"
   chmod 600 "$CONF/config.json"
-  echo "   created config.json (browser: $browser, file manager: $files, new private sync topic)"
+  echo "   created config.json (browser: $browser, file manager: $files, new private sync topic: pair the phone again with `lockdown pair`)"
 fi
 for f in allow.txt focus-allow.txt; do [[ -e $CONF/$f ]] || cp "$REPO/config/$f" "$CONF/$f"; done
 

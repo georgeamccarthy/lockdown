@@ -22,6 +22,7 @@ ALLOW = os.path.expanduser("~/.config/lockdown/allow.txt")
 FOCUS_ALLOW = os.path.expanduser("~/.config/lockdown/focus-allow.txt")
 FOCUS_LIST = os.path.expanduser("~/.local/state/lockdown/focus-urls.list")
 QUEUE = os.path.expanduser("~/.local/state/lockdown/held.jsonl")  # browser opens held until the lockdown ends
+PEERS = os.path.expanduser("~/.local/state/lockdown/peers")  # devices that have confirmed a lock (see check_ack)
 LOG = os.path.expanduser("~/.local/state/lockdown/log.jsonl")  # what was allowed/blocked and why (for debugging)
 BEDTIME = "/etc/lockdown/bedtime.conf"
 NET = "/usr/local/bin/lockdown-net"
@@ -453,6 +454,18 @@ def ask_join(t, frm):
     if r.stdout.strip() == "lock" and t > time.time(): start(t, keys=True, broadcast=False)
 
 
+ACKED = set()
+
+
+def check_ack(end):
+    # A paired phone answers each LOCK with ACK. If one that has answered before stays silent
+    # (it was re-installed, or is still on an old topic after config.json changed), say so.
+    time.sleep(120)
+    if end in ACKED or end <= time.time() or not os.path.exists(PEERS): return
+    notify("-u", "critical", "Phone didn't confirm the lockdown",
+           "It may be offline or on an old sync topic. Run `lockdown pair` and scan the code with the phone.")
+
+
 def listen():
     if not TOPIC: return
     since = "1m"  # after a drop, replay what was missed (ntfy keeps 12h)
@@ -464,8 +477,16 @@ def listen():
                     if m.get("event") != "message": continue
                     since = m.get("id", since)
                     p = m.get("message", "").split()
-                    if len(p) != 3 or p[0] != "LOCK" or p[2] == DEVICE: continue
+                    if len(p) != 3 or not p[1].isdigit(): continue
                     t = int(p[1])
+                    if p[0] == "ACK" and p[2] != DEVICE:
+                        ACKED.add(t)
+                        if not os.path.exists(PEERS): open(PEERS, "w").close()
+                        continue
+                    if p[0] != "LOCK": continue
+                    if p[2] == DEVICE:
+                        if t > time.time(): threading.Thread(target=check_ack, args=(t,), daemon=True).start()
+                        continue
                     if t > time.time() and not active(state()):
                         threading.Thread(target=ask_join, args=(t, p[2]), daemon=True).start()
         except Exception as e:

@@ -34,7 +34,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import kotlin.concurrent.thread
 
-// Messages on the ntfy topic are plain text: "LOCK <endEpochSeconds> <device>".
+// Messages on the ntfy topic are plain text: "LOCK <endEpochSeconds> <device>", answered by "ACK <endEpochSeconds> <device>".
 object Lock {
     const val DEVICE = "phone"
 
@@ -109,9 +109,11 @@ object Lock {
         val p = msg.split(" ")
         if (p.size != 3 || p[2] == DEVICE) return
         val end = p[1].toLongOrNull() ?: return
-        if (p[0] != "LOCK") return
+        if (p[0] != "LOCK" || end * 1000 <= System.currentTimeMillis()) return
         // Laptop started a lockdown: lock straight away (the accessibility service lets us start activities from the background).
-        if (end * 1000 > System.currentTimeMillis() && end > end(c)) start(c, end, false)
+        if (end > end(c)) start(c, end, false)
+        // Tell the laptop we got it; it warns when a lock goes unconfirmed (e.g. the phone is on an old topic).
+        thread { post(c, "ACK $end $DEVICE") }
     }
 
     /** Replay the last few hours of the topic (blocking): catches a laptop lockdown the stream missed. */
@@ -217,9 +219,10 @@ class MainActivity : Activity() {
         val pm = getSystemService(android.os.PowerManager::class.java)
         if (!pm.isIgnoringBatteryOptimizations(packageName))
             startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        // Pair first, so the catch-up below already reads the new topic.
+        val note = intent?.dataString?.let { Lock.pair(this, it) ?: "Paired with the laptop." }
         thread { Lock.catchUp(this) }.join(6000) // a laptop lockdown already running? join it instead of picking a time
         if (Lock.active(this)) { Lock.start(this, Lock.until(this), false); finish(); return }
-        val note = intent?.dataString?.let { Lock.pair(this, it) ?: "Paired with the laptop." }
         show(note)
     }
 
@@ -280,7 +283,7 @@ class SyncService : Service() {
 
     // ntfy keeps messages for 12h, so every (re)connect asks for what came since the last one seen.
     // Without this, a LOCK sent while the stream was down (doze, network change) was lost.
-    private var since = "10m"
+    private var since = "12h" // all ntfy keeps; expired or already-applied locks are ignored
 
     private fun loop() {
         while (running) {
