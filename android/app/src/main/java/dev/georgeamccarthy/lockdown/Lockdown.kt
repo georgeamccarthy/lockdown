@@ -70,14 +70,14 @@ object Lock {
     fun clock(c: Context): String? = c.packageManager.resolveActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS), 0)
         ?.activityInfo?.packageName?.takeIf { it != "android" }
     private var allowedCache = emptySet<String>() to 0L
-    /** This app, the default Phone/Messages/Clock apps, Google Keep and Recorder, every enabled keyboard, and system permission/call screens. */
+    /** This app, the default Phone/Messages/Clock apps, Google Keep, Recorder, Claude, every enabled keyboard, and system permission/call screens. */
     fun allowed(c: Context): Set<String> {
         if (System.currentTimeMillis() - allowedCache.second < 60_000) return allowedCache.first
         val ime = c.getSystemService(InputMethodManager::class.java).enabledInputMethodList.map { it.packageName }
         val set = (listOfNotNull(c.packageName, dialer(c), sms(c), clock(c)) + ime + listOf(
             "android", "com.android.phone", "com.android.server.telecom",
             "com.android.permissioncontroller", "com.google.android.permissioncontroller",
-            "com.google.android.keep", "com.google.android.apps.recorder",
+            "com.google.android.keep", "com.google.android.apps.recorder", "com.anthropic.claude",
         )).toSet()
         allowedCache = set to System.currentTimeMillis()
         return set
