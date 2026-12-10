@@ -7,6 +7,9 @@
   lockdown both <min>      focus + net
   lockdown session <min>   focus session: only this workspace's programs + open browser tabs
   lockdown status          show what's locked
+  lockdown bedtime         show the bedtime window
+  lockdown bedtime HH:MM-HH:MM          change it on the laptop and the phone
+  lockdown bedtime tonight HH:MM[-HH:MM] just for tonight (reverts itself in the morning)
   lockdown pair            show the QR code that links the phone app to this laptop
   lockdown daemon          (systemd) enforce locks, sync with the phone over ntfy
 
@@ -413,6 +416,46 @@ def bedtime():
     return f"{kv['START']}-{kv['END']}" if "START" in kv and "END" in kv else None
 
 
+def bedtime_tonight():
+    """The one-night override as (window, until), or None."""
+    try: kv = dict(l.strip().split("=", 1) for l in open(BEDTIME) if "=" in l and not l.startswith("#"))
+    except FileNotFoundError: return None
+    if kv.get("TONIGHT") and int(kv.get("TONIGHT_UNTIL", 0)) > time.time(): return kv["TONIGHT"], int(kv["TONIGHT_UNTIL"])
+    return None
+
+
+def set_bedtime(a):
+    import re, datetime as dt
+    if not a:
+        t = bedtime_tonight()
+        print(f"Bedtime {bedtime() or 'off'}" + (f", tonight {t[0]} (until {time.strftime('%a %H:%M', time.localtime(t[1]))})" if t else "")); return
+    if active(state()): sys.exit("Can't change bedtime during a lockdown.")
+    tonight = a[0] == "tonight"
+    w = a[1] if tonight and len(a) > 1 else a[0]
+    if tonight and "-" not in w: w += "-" + (bedtime() or "-08:45").split("-")[1]
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d", w): sys.exit("Bedtime must look like 23:00-08:45.")
+    until = 0
+    if tonight:  # lasts until the end of the next window that starts at the new time
+        now = dt.datetime.now().replace(second=0, microsecond=0)
+        at = lambda hm, after: next(d for d in (after.replace(hour=int(hm[:2]), minute=int(hm[3:])) + dt.timedelta(days=i) for i in range(3)) if d > after)
+        until = int(at(w[6:], at(w[:5], now - dt.timedelta(hours=6))).timestamp())
+    if subprocess.run(["sudo", "-n", NET, "bedtime", w] + ([str(until)] if until else [])).returncode: sys.exit("Couldn't update the laptop's bedtime.")
+    sent = time.time()
+    post(f"BED {w} {until} {DEVICE}")
+    print(f"Laptop: bedtime {'tonight ' if tonight else ''}{w}" + (f" (until {time.strftime('%a %H:%M', time.localtime(until))})" if until else ""))
+    # Wait for the phone to confirm
+    for _ in range(10):
+        time.sleep(2)
+        try:
+            with urllib.request.urlopen(f"{SERVER}/{TOPIC}/json?poll=1&since={int(sent) - 1}", timeout=10) as r:
+                for line in r:
+                    p = json.loads(line).get("message", "").split()
+                    if p[:2] == ["BEDOK", str(until)] and p[-1] != DEVICE: print("Phone: updated."); return
+                    if p[:2] == ["BEDNO", str(until)] and p[-1] != DEVICE: print("Phone: refused (it's in a lockdown)."); return
+        except Exception: pass
+    print("Phone didn't confirm (offline?). It will pick the change up when it reconnects within 3h.")
+
+
 def pair():
     if not TOPIC:
         print(f"No sync topic set. Add one to {CONFIG} (install.sh does this), then run `lockdown pair` again."); return
@@ -505,6 +548,7 @@ def main():
         threading.Thread(target=listen, daemon=True).start(); enforce()
     elif cmd == "status": print(status())
     elif cmd == "pair": pair()
+    elif cmd == "bedtime": set_bedtime(a[1:])
     elif cmd == "hold": sys.exit(hold(a[1:]))
     elif cmd == "focus" and len(a) > 1: start(mins(), keys=True)
     elif cmd == "net" and len(a) > 1: start(mins(), keys=False, net=True)

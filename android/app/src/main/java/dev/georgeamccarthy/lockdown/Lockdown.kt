@@ -47,7 +47,10 @@ object Lock {
     // ---- settings (set by the pairing link from `lockdown pair`, or on the start screen) ----
     fun server(c: Context) = prefs(c).getString("server", "https://ntfy.sh")!!.trimEnd('/')
     fun topic(c: Context) = prefs(c).getString("topic", null)
-    fun bedtime(c: Context) = prefs(c).getString("bed", null)  // "HH:MM-HH:MM" or null for none
+    /** Tonight's override (sent by `lockdown bedtime tonight`) while it lasts, else the usual window. */
+    fun bedtime(c: Context) = prefs(c).getString("bed_tmp", null)?.takeIf { prefs(c).getLong("bed_tmp_until", 0) * 1000 > System.currentTimeMillis() }
+        ?: usualBedtime(c)
+    fun usualBedtime(c: Context) = prefs(c).getString("bed", null)  // "HH:MM-HH:MM" or null for none
     private val HHMM = Regex("^([01]\\d|2[0-3]):[0-5]\\d$")
     fun validBed(b: String) = b.split("-").let { it.size == 2 && it.all { t -> HHMM.matches(t) } }
     fun setBedtime(c: Context, b: String?) = prefs(c).edit().putString("bed", b?.takeIf { validBed(it) }).apply()
@@ -108,6 +111,15 @@ object Lock {
     /** Act on one ntfy message from the other device. */
     fun handle(c: Context, msg: String) {
         val p = msg.split(" ")
+        if (p.size == 4 && p[0] == "BED" && p[3] != DEVICE) {  // BED <window> <until epoch, 0 = permanent> <device>
+            val until = p[2].toLongOrNull() ?: return
+            if (!validBed(p[1]) || (until != 0L && until * 1000 <= System.currentTimeMillis())) return
+            if (active(c)) { thread { post(c, "BEDNO $until $DEVICE") }; return }
+            if (until == 0L) prefs(c).edit().putString("bed", p[1]).remove("bed_tmp").remove("bed_tmp_until").apply()
+            else prefs(c).edit().putString("bed_tmp", p[1]).putLong("bed_tmp_until", until).apply()
+            thread { post(c, "BEDOK $until $DEVICE") }
+            return
+        }
         if (p.size != 3 || p[2] == DEVICE) return
         val end = p[1].toLongOrNull() ?: return
         if (p[0] != "LOCK" || end * 1000 <= System.currentTimeMillis()) return
@@ -258,7 +270,7 @@ class MainActivity : Activity() {
 
         text("Bedtime", 20f)
         text("Every night in this window only Phone, Messages and Clock work. HH:MM-HH:MM, blank for none.")
-        val bed = EditText(this).apply { setText(Lock.bedtime(this@MainActivity) ?: ""); hint = "00:00-06:00"; setSingleLine() }
+        val bed = EditText(this).apply { setText(Lock.usualBedtime(this@MainActivity) ?: ""); hint = "00:00-06:00"; setSingleLine() }
         root.addView(bed)
         root.addView(Button(this).apply { text = "Save bedtime"
             setOnClickListener {

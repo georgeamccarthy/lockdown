@@ -59,6 +59,8 @@ lockdown net <min>       block the internet
 lockdown both <min>      focus + internet block
 lockdown status          what's locked and for how long
 lockdown pair            QR code for the phone app
+lockdown bedtime HH:MM-HH:MM            change bedtime on the laptop and phone
+lockdown bedtime tonight HH:MM[-HH:MM]  just for tonight (reverts itself next morning)
 ```
 
 ## Configuration
@@ -71,7 +73,7 @@ Everything lives in `~/.config/lockdown/`:
 | `allow.txt` | Hosts, IPs or CIDR ranges reachable during an internet block |
 | `focus-allow.txt` | Sites always allowed in a focus session (host for a whole site, host/path for one page) |
 
-Bedtime: `./install.sh --bedtime 23:30-06:30` (laptop), and re-run `lockdown pair` on the phone or edit it in the app. Restart the service after editing `config.json`: `systemctl --user restart lockdown`.
+Bedtime: `lockdown bedtime 23:30-06:30` sets it on the laptop and sends it to the phone over the sync channel (no cable). `lockdown bedtime tonight 00:00` moves it for one night only. The phone ignores changes during a lockdown. Restart the service after editing `config.json`: `systemctl --user restart lockdown`.
 
 ## How it works
 

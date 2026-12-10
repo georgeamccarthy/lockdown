@@ -4,6 +4,7 @@
 #   lockdown-net off
 #   lockdown-net policy-on < urls   limit Chromium/Helium to the listed pages (managed policy, reloaded live)
 #   lockdown-net policy-off
+#   lockdown-net bedtime HH:MM-HH:MM [UNTIL]   set the bedtime window; with UNTIL (epoch) it only overrides it until then
 # Lists come on stdin, one entry per line, never as a path: this runs as root and must not read files for the caller.
 set -euo pipefail
 POLICY=/etc/chromium/policies/managed/lockdown-focus.json
@@ -54,5 +55,16 @@ NFT
     chmod 644 "$POLICY.tmp"
     mv "$POLICY.tmp" "$POLICY" ;;
   policy-off) rm -f "$POLICY" ;;
-  *) echo "usage: lockdown-net on|policy-on < list, or off|policy-off" >&2; exit 2 ;;
+  bedtime)
+    re='^([01][0-9]|2[0-3]):[0-5][0-9]$'; w=${2-}; until=${3-}
+    [[ ${w%-*} =~ $re && ${w#*-} =~ $re ]] || { echo "bedtime must look like 23:00-08:45" >&2; exit 2; }
+    conf=/etc/lockdown/bedtime.conf; install -d -m755 /etc/lockdown
+    start=$(sed -n 's/^START=//p' "$conf" 2>/dev/null); end=$(sed -n 's/^END=//p' "$conf" 2>/dev/null)
+    tonight=""; tuntil=""
+    if [[ -n $until ]]; then [[ $until =~ ^[0-9]{10}$ ]] || { echo "bad UNTIL" >&2; exit 2; }; tonight=$w; tuntil=$until
+    else start=${w%-*}; end=${w#*-}; fi
+    printf '# Bedtime window (24h HH:MM). Change with: lockdown bedtime HH:MM-HH:MM\nSTART=%s\nEND=%s\n' "$start" "$end" > "$conf.tmp"
+    [[ -n $tonight ]] && printf '# One-off override (lockdown bedtime tonight), until epoch TONIGHT_UNTIL\nTONIGHT=%s\nTONIGHT_UNTIL=%s\n' "$tonight" "$tuntil" >> "$conf.tmp"
+    chmod 644 "$conf.tmp"; mv "$conf.tmp" "$conf" ;;
+  *) echo "usage: lockdown-net on|policy-on < list, or off|policy-off|bedtime HH:MM-HH:MM [UNTIL]" >&2; exit 2 ;;
 esac
