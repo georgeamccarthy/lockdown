@@ -73,7 +73,7 @@ object Lock {
     fun clock(c: Context): String? = c.packageManager.resolveActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS), 0)
         ?.activityInfo?.packageName?.takeIf { it != "android" }
     private var allowedCache = emptySet<String>() to 0L
-    /** This app, the default Phone/Messages/Clock apps, Google Keep, Recorder, Claude, every enabled keyboard, and system permission/call screens. */
+    /** This app, the default Phone/Messages/Clock apps, Google Keep, Recorder, Claude, pm, every enabled keyboard, and system permission/call screens. */
     fun allowed(c: Context): Set<String> {
         if (System.currentTimeMillis() - allowedCache.second < 60_000) return allowedCache.first
         val ime = c.getSystemService(InputMethodManager::class.java).enabledInputMethodList.map { it.packageName }
@@ -81,6 +81,7 @@ object Lock {
             "android", "com.android.phone", "com.android.server.telecom",
             "com.android.permissioncontroller", "com.google.android.permissioncontroller",
             "com.google.android.keep", "com.google.android.apps.recorder", "com.anthropic.claude",
+            "dev.georgeamccarthy.pm",
         )).toSet()
         allowedCache = set to System.currentTimeMillis()
         return set
@@ -204,8 +205,12 @@ class LockActivity : Activity() {
         }
         status = TextView(this).apply { setTextColor(Color.WHITE); textSize = 28f; gravity = Gravity.CENTER }
         root.addView(status)
-        for ((label, pkg) in listOf("Phone" to Lock.dialer(this), "Messages" to Lock.sms(this), "Clock" to Lock.clock(this)))
-            if (pkg != null) root.addView(Button(this).apply { text = label; setOnClickListener { Lock.launch(this@LockActivity, pkg) } })
+        // The launcher isn't allowed, so every allowed app needs a button here or it can't be opened.
+        val apps = listOf("Phone" to Lock.dialer(this), "Messages" to Lock.sms(this), "Clock" to Lock.clock(this),
+            "Claude" to "com.anthropic.claude", "pm" to "dev.georgeamccarthy.pm",
+            "Keep" to "com.google.android.keep", "Recorder" to "com.google.android.apps.recorder")
+        for ((label, pkg) in apps)
+            if (pkg != null && packageManager.getLaunchIntentForPackage(pkg) != null) root.addView(Button(this).apply { text = label; setOnClickListener { Lock.launch(this@LockActivity, pkg) } })
         setContentView(root)
     }
 
