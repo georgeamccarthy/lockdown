@@ -438,7 +438,11 @@ def set_bedtime(a):
     if tonight:  # lasts until the end of the next window that starts at the new time
         now = dt.datetime.now().replace(second=0, microsecond=0)
         at = lambda hm, after: next(d for d in (after.replace(hour=int(hm[:2]), minute=int(hm[3:])) + dt.timedelta(days=i) for i in range(3)) if d > after)
-        until = int(at(w[6:], at(w[:5], now - dt.timedelta(hours=6))).timestamp())
+        end = at(w[6:], at(w[:5], now - dt.timedelta(hours=6)))
+        # Ending earlier than usual: keep the override until the usual end, or the usual window would lock again straight away.
+        us, ue = (bedtime() or "00:00-00:00").split("-")
+        if (us <= w[6:] < ue) if us <= ue else (w[6:] >= us or w[6:] < ue): end = at(ue, end)
+        until = int(end.timestamp())
     if subprocess.run(["sudo", "-n", NET, "bedtime", w] + ([str(until)] if until else [])).returncode: sys.exit("Couldn't update the laptop's bedtime.")
     sent = time.time()
     post(f"BED {w} {until} {DEVICE}")
