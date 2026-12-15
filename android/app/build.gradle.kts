@@ -10,7 +10,7 @@ val keystore = rootProject.file("keystore.properties").takeIf { it.exists() }?.l
 android {
     namespace = "dev.georgeamccarthy.lockdown"
     compileSdk = 36
-    defaultConfig { applicationId = "dev.georgeamccarthy.lockdown"; minSdk = 33; targetSdk = 36; versionCode = 6; versionName = "1.1.0" }
+    defaultConfig { applicationId = "dev.georgeamccarthy.lockdown"; minSdk = 33; targetSdk = 36; versionCode = 7; versionName = "1.1.1" }
     signingConfigs {
         if (keystore != null) create("release") {
             storeFile = file(keystore.getProperty("storeFile")); storePassword = keystore.getProperty("storePassword")
