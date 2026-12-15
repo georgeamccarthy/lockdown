@@ -140,9 +140,14 @@ def fullscreen():
         hl('hl.dispatch(hl.dsp.window.fullscreen({ mode = "fullscreen" }))')
 
 
+def sync_req(url, data=None):
+    # Python's default User-Agent is refused by some proxies in front of ntfy (Cloudflare's bot check).
+    return urllib.request.Request(url, data=data, headers={"User-Agent": "lockdown"})
+
+
 def post(msg):
     if not TOPIC: return
-    try: urllib.request.urlopen(urllib.request.Request(f"{SERVER}/{TOPIC}", data=msg.encode()), timeout=10)
+    try: urllib.request.urlopen(sync_req(f"{SERVER}/{TOPIC}", msg.encode()), timeout=10)
     except Exception as e: print("ntfy post failed:", e, file=sys.stderr)
 
 
@@ -714,7 +719,7 @@ def set_bedtime(a):
     for _ in range(10):
         time.sleep(2)
         try:
-            with urllib.request.urlopen(f"{SERVER}/{TOPIC}/json?poll=1&since={int(sent) - 1}", timeout=10) as r:
+            with urllib.request.urlopen(sync_req(f"{SERVER}/{TOPIC}/json?poll=1&since={int(sent) - 1}"), timeout=10) as r:
                 for line in r:
                     p = json.loads(line).get("message", "").split()
                     if p[:2] == ["BEDOK", str(until)] and p[-1] != DEVICE: print("Phone: updated."); return
@@ -786,7 +791,7 @@ def listen():
     since = "1m"  # after a drop, replay what was missed (ntfy keeps 12h)
     while True:
         try:
-            with urllib.request.urlopen(f"{SERVER}/{TOPIC}/json?since={since}", timeout=90) as stream:
+            with urllib.request.urlopen(sync_req(f"{SERVER}/{TOPIC}/json?since={since}"), timeout=90) as stream:
                 for line in stream:
                     m = json.loads(line)
                     if m.get("event") != "message": continue
