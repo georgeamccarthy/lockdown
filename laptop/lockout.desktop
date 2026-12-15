@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lockout
+Comment=Block your time sinks (X, YouTube, Instagram…) on laptop + phone
+Exec=@BIN@ lockout
+Icon=action-unavailable
+Keywords=lockdown;block;distraction;social;youtube;focus;
+Terminal=false

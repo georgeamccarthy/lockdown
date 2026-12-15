@@ -67,8 +67,10 @@ fi
 say "Starting the lockdown user service"
 mkdir -p ~/.config/systemd/user ~/.local/share/applications
 install -m644 "$REPO/laptop/lockdown.service" ~/.config/systemd/user/lockdown.service
-rm -f ~/.local/share/applications/lockdown.desktop  # never write through an old symlink
-sed "s|@BIN@|$BIN|" "$REPO/laptop/lockdown.desktop" > ~/.local/share/applications/lockdown.desktop
+for app in lockdown lockout; do  # launcher entries
+  rm -f ~/.local/share/applications/$app.desktop  # never write through an old symlink
+  sed "s|@BIN@|$BIN|" "$REPO/laptop/$app.desktop" > ~/.local/share/applications/$app.desktop
+done
 systemctl --user daemon-reload
 systemctl --user enable lockdown.service >/dev/null 2>&1
 systemctl --user restart lockdown.service

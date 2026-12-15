@@ -33,12 +33,13 @@ cd ~/.local/share/lockdown-src
 ./install.sh
 ```
 
-The installer links the `lockdown` command to the checkout, installs a small root helper (with a sudoers rule so lockdowns can start without a password), a systemd user service, a launcher entry and the bar icon, and offers to set up bedtime. Re-run it after a `git pull` to update. `./uninstall.sh` removes everything.
+The installer links the `lockdown` command to the checkout, installs a small root helper (with a sudoers rule so lockdowns can start without a password), a systemd user service, launcher entries (Lockdown, and Lockout which opens straight to the lockout picker) and the bar icon, and offers to set up bedtime. Re-run it after a `git pull` to update. `./uninstall.sh` removes everything.
 
-To add Lockdown to the Omarchy menu, add this line to `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
+To add Lockdown and Lockout to the Omarchy menu, add these lines to `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
 
 ```jsonc
 "lockdown": {"icon":"󰌾","label":"Lockdown","action":"$HOME/.local/bin/lockdown","aliases":["lockdown","focus"],"description":"Focus session, lock a window, or block the internet"},
+"lockout": {"icon":"󰂭","label":"Lockout","action":"$HOME/.local/bin/lockdown lockout","aliases":["lockout","block"],"description":"Block your time sinks (X, YouTube, Instagram…) on laptop + phone"},
 ```
 
 ### Phone

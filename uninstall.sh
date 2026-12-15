@@ -5,7 +5,7 @@ if [[ -x ~/.local/bin/lockdown ]] && ~/.local/bin/lockdown status | grep -qv '^N
   echo "A lockdown is running. Uninstall after it ends."; exit 1
 fi
 systemctl --user disable --now lockdown.service 2>/dev/null || true
-rm -f ~/.config/systemd/user/lockdown.service ~/.local/share/applications/lockdown.desktop ~/.local/bin/lockdown
+rm -f ~/.config/systemd/user/lockdown.service ~/.local/share/applications/lockdown.desktop ~/.local/share/applications/lockout.desktop ~/.local/bin/lockdown
 systemctl --user daemon-reload
 if [[ -L ~/.config/omarchy/plugins/georgeamccarthy.lockdown ]]; then
   omarchy plugin disable georgeamccarthy.lockdown >/dev/null 2>&1 || true
