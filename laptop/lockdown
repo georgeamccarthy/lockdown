@@ -801,7 +801,9 @@ def listen():
                         t = int(p[1])
                         if p[2] == DEVICE:
                             if t > time.time(): threading.Thread(target=check_ack, args=(t,), daemon=True).start()
-                        elif t > time.time(): start_lockout(t, extra=p[3].split(","), broadcast=False)
+                        elif t > time.time():
+                            start_lockout(t, extra=p[3].split(","), broadcast=False)
+                            post(f"ACK {t} {DEVICE}")  # so a sender like `pm lockout start` can confirm it
                         continue
                     if len(p) != 3 or not p[1].isdigit(): continue
                     t = int(p[1])
