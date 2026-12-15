@@ -47,7 +47,8 @@ To add Lockdown and Lockout to the Omarchy menu, add these lines to `~/.config/o
 1. Download `lockdown.apk` from the [latest release](https://github.com/georgeamccarthy/lockdown/releases/latest) and install it.
 2. Open it and turn the blocker on under Accessibility. Android hides that switch for sideloaded apps at first: if it's greyed out, go to **App info → ⋮ → Allow restricted settings**, then try again.
 3. Allow notifications and let it ignore battery optimisation (so the sync connection survives doze).
-4. On the laptop run `lockdown pair` and scan the QR code with the phone's camera (or paste the link into the app).
+4. Tap **Allow updates** on its start screen (lets it install apps) so it can update itself from new releases. The first update may ask for one tap; after that they install silently. Updates never install during a lockdown or lockout.
+5. On the laptop run `lockdown pair` and scan the QR code with the phone's camera (or paste the link into the app).
 
 The phone works on its own too: skip pairing and set a bedtime in the app.
 
@@ -85,6 +86,10 @@ Everything lives in `~/.config/lockdown/`:
 `lockdown lockout edit` toggles entries in a menu. With a Track Everything server (my self-hosted screen-time tracker; anything that answers its `GET /api/rollup?from=&to=` with `{devices, rows: [[device_id, "web"|"app", host-or-app, hour, ms]]}` works) it starts from your most-used sites and apps over the last 30 days across both devices: set `track_server` and `track_token` (a read-only `viewer` device token) in `config.json`. Without it the menu shows your list and an Add… entry. Browsers, terminals, launchers and system UI are never suggested.
 
 Bedtime: `lockdown bedtime 23:30-06:30` sets it on the laptop and sends it to the phone over the sync channel (no cable). `lockdown bedtime tonight 00:00` moves it for one night only. The phone ignores changes during a lockdown. Restart the service after editing `config.json`: `systemctl --user restart lockdown`.
+
+### Releasing the phone app
+
+`android/release.sh "what changed"` builds the signed APK, publishes it as a GitHub release (`lockdown.apk` and `version.txt`, the version code), and sends `UPDATE <version-code>` on the sync topic so the phone installs it within seconds. Phones also check every 6 hours. It bumps the version if the current one is already released. You'll need `gh` and `android/keystore.properties` pointing at the release key.
 
 ## How it works
 

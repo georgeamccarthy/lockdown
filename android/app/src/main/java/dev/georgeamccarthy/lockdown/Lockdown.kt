@@ -38,6 +38,7 @@ import kotlin.concurrent.thread
 
 // Messages on the ntfy topic are plain text: "LOCK <endEpochSeconds> <device>", answered by "ACK <endEpochSeconds> <device>".
 // A lockout (only the listed sites and apps blocked) is "OUT <endEpochSeconds, 0 = just the new list> <device> <a,b,...>".
+// "UPDATE <versionCode> <device>": a new app release is out (see Update.kt).
 object Lock {
     const val DEVICE = "phone"
 
@@ -155,6 +156,7 @@ object Lock {
     /** Act on one ntfy message from the other device. */
     fun handle(c: Context, msg: String) {
         val p = msg.split(" ")
+        if (p.size == 3 && p[0] == "UPDATE") { p[1].toLongOrNull()?.let { Update.announce(c, it) }; return }
         if (p.size == 4 && p[0] == "OUT" && p[2] != DEVICE) {
             val end = p[1].toLongOrNull() ?: return
             val list = items(p[3])
@@ -226,6 +228,7 @@ class BlockerService : AccessibilityService() {
                 startActivity(Intent(this@BlockerService, LockActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             else if (Lock.blockedApp(this@BlockerService, fg)) leaveApp(fg)
             if (++n % 3 == 0) thread { Lock.catchUp(this@BlockerService) } // backstop if the sync stream is down
+            Update.maybe(this@BlockerService)
             h.postDelayed(this, 20_000)
         }
     }
@@ -407,6 +410,12 @@ class MainActivity : Activity() {
                 if (v.isNotEmpty() && !Lock.validBed(v)) { show("Bedtime must look like 00:00-06:00."); return@setOnClickListener }
                 Lock.setBedtime(this@MainActivity, v.ifEmpty { null }); show(if (v.isEmpty()) "Bedtime off." else "Bedtime set to $v.")
             } })
+        text("Updates", 20f)
+        text("Version ${Update.version(this)}. Updates install themselves from GitHub (never during a lockdown or lockout).")
+        if (!Update.allowed(this)) root.addView(Button(this).apply { text = "Allow updates"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) } })
+        root.addView(Button(this).apply { text = "Check for updates"
+            setOnClickListener { val a = this@MainActivity; thread { val r = Update.check(a); runOnUiThread { show(r) } } } })
         setContentView(android.widget.ScrollView(this).apply { addView(root) })
     }
 }
