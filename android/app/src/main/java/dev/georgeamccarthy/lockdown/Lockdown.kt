@@ -159,10 +159,11 @@ object Lock {
         if (p.size == 3 && p[0] == "UPDATE") { p[1].toLongOrNull()?.let { Update.announce(c, it) }; return }
         if (p.size == 4 && p[0] == "OUT" && p[2] != DEVICE) {
             val end = p[1].toLongOrNull() ?: return
-            val list = items(p[3])
-            if (end == 0L) { setOutList(c, list); return }  // the laptop's list changed
+            val own = p[3] == "-"  // "-": a scheduler (e.g. a calendar on a server) starting a lockout with the list we have
+            val list = if (own) emptySet() else items(p[3])
+            if (end == 0L) { if (!own) setOutList(c, list); return }  // the laptop's list changed
             if (end * 1000 <= System.currentTimeMillis()) return
-            setOutList(c, list)
+            if (!own) setOutList(c, list)
             lockout(c, end, list, false)
             thread { post(c, "ACK $end $DEVICE") }
             return
