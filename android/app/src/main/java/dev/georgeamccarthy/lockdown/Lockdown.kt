@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.provider.AlarmClock
 import android.provider.Settings
@@ -27,6 +28,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -35,6 +37,7 @@ import java.util.Date
 import kotlin.concurrent.thread
 
 // Messages on the ntfy topic are plain text: "LOCK <endEpochSeconds> <device>", answered by "ACK <endEpochSeconds> <device>".
+// A lockout (only the listed sites and apps blocked) is "OUT <endEpochSeconds, 0 = just the new list> <device> <a,b,...>".
 object Lock {
     const val DEVICE = "phone"
 
@@ -101,6 +104,46 @@ object Lock {
         return endAt.toEpochSecond()
     }
     fun setEnd(c: Context, end: Long) = prefs(c).edit().putLong("end", end).apply()
+
+    // ---- lockout: the sites and apps on the laptop's list are blocked, everything else works ----
+    fun outEnd(c: Context) = prefs(c).getLong("out_end", 0)
+    fun outActive(c: Context) = outEnd(c) * 1000 > System.currentTimeMillis()
+    /** The list from the laptop (`lockdown lockout edit`): sites (x.com) and app packages. */
+    fun outList(c: Context): Set<String> = prefs(c).getString("out_list", "")!!.split(",").filter { it.isNotEmpty() }.toSet()
+    /** What's blocked right now: the list, plus anything a running lockout added. */
+    fun outItems(c: Context): Set<String> = outList(c) + prefs(c).getString("out_items", "")!!.split(",").filter { it.isNotEmpty() }
+    private val ITEM = Regex("^[a-z0-9][a-z0-9._-]{0,99}$")
+    private fun items(s: String) = s.split(",").map { it.trim().lowercase() }.filter { ITEM.matches(it) }.toSet()
+    /** The list can only grow during a lockout. */
+    fun setOutList(c: Context, list: Set<String>) {
+        prefs(c).edit().putString("out_list", (if (outActive(c)) outList(c) + list else list).joinToString(",")).apply()
+    }
+    /** Start or extend a lockout; it can only get longer and block more. Returns false if nothing changed. */
+    fun lockout(c: Context, end: Long, extra: Set<String>, broadcast: Boolean): Boolean {
+        val now = outActive(c)
+        val old = if (now) outItems(c) else outList(c)
+        val all = old + extra
+        if (now && end <= outEnd(c) && all == old) return false
+        prefs(c).edit().putLong("out_end", maxOf(end, if (now) outEnd(c) else 0))
+            .putString("out_items", all.joinToString(",")).apply()
+        if (broadcast) thread { post(c, "OUT ${outEnd(c)} $DEVICE ${all.joinToString(",").ifEmpty { "-" }}") }
+        return true
+    }
+    /** pkg is a blocked app (only during a lockout). */
+    fun blockedApp(c: Context, pkg: String) = outActive(c) && pkg in outItems(c)
+    /** host (or a parent domain of it) is a blocked site (only during a lockout). */
+    fun blockedSite(c: Context, host: String): Boolean {
+        if (!outActive(c)) return false
+        val list = outItems(c)
+        var h = host.lowercase().removePrefix("www.")
+        while (true) {
+            if (h in list) return true
+            h = h.substringAfter('.', "").takeIf { it.contains('.') } ?: return false
+        }
+    }
+    fun label(c: Context, pkg: String): String = runCatching {
+        c.packageManager.getApplicationLabel(c.packageManager.getApplicationInfo(pkg, 0)).toString()
+    }.getOrDefault(pkg)
     fun hhmm(end: Long): String = SimpleDateFormat("HH:mm").format(Date(end * 1000))
 
     fun start(c: Context, end: Long, broadcast: Boolean) {
@@ -112,6 +155,16 @@ object Lock {
     /** Act on one ntfy message from the other device. */
     fun handle(c: Context, msg: String) {
         val p = msg.split(" ")
+        if (p.size == 4 && p[0] == "OUT" && p[2] != DEVICE) {
+            val end = p[1].toLongOrNull() ?: return
+            val list = items(p[3])
+            if (end == 0L) { setOutList(c, list); return }  // the laptop's list changed
+            if (end * 1000 <= System.currentTimeMillis()) return
+            setOutList(c, list)
+            lockout(c, end, list, false)
+            thread { post(c, "ACK $end $DEVICE") }
+            return
+        }
         if (p.size == 4 && p[0] == "BED" && p[3] != DEVICE) {  // BED <window> <until epoch, 0 = permanent> <device>
             val until = p[2].toLongOrNull() ?: return
             if (!validBed(p[1]) || (until != 0L && until * 1000 <= System.currentTimeMillis())) return
@@ -162,15 +215,16 @@ object Lock {
         ?.split(':')?.any { it.startsWith(c.packageName + "/") } == true
 }
 
-/** Sends you back to the lock screen whenever a non-allowed app comes to the front. */
+/** Sends you back to the lock screen whenever a non-allowed app comes to the front; during a lockout, out of blocked apps and sites. */
 class BlockerService : AccessibilityService() {
     private val h = Handler(Looper.getMainLooper())
     private var fg = ""
-    // Bedtime can begin while you're sitting in an app, with no window event to react to.
+    // Bedtime (or a lockout) can begin while you're sitting in an app, with no window event to react to.
     private val check = object : Runnable {
         override fun run() {
             if (Lock.active(this@BlockerService) && fg !in Lock.allowed(this@BlockerService) && fg != "com.android.systemui")
                 startActivity(Intent(this@BlockerService, LockActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            else if (Lock.blockedApp(this@BlockerService, fg)) leaveApp(fg)
             if (++n % 3 == 0) thread { Lock.catchUp(this@BlockerService) } // backstop if the sync stream is down
             h.postDelayed(this, 20_000)
         }
@@ -180,10 +234,18 @@ class BlockerService : AccessibilityService() {
     override fun onDestroy() { h.removeCallbacks(check); super.onDestroy() }
 
     override fun onAccessibilityEvent(e: AccessibilityEvent) {
-        if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = e.packageName?.toString() ?: return
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            if (pkg == fg && !Lock.active(this) && Lock.outActive(this) && browser(pkg)) checkUrl(pkg)
+            return
+        }
+        if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         if (pkg != "com.android.systemui") fg = pkg
-        if (!Lock.active(this)) return
+        if (!Lock.active(this)) {
+            if (Lock.blockedApp(this, pkg)) leaveApp(pkg)
+            else if (Lock.outActive(this) && browser(pkg)) checkUrl(pkg)
+            return
+        }
         if (pkg == "com.android.systemui") {
             // Close the notification shade / quick settings (they lead to Settings).
             performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE); return
@@ -192,6 +254,49 @@ class BlockerService : AccessibilityService() {
         startActivity(Intent(this, LockActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
     override fun onInterrupt() {}
+
+    // ---- lockout ----
+    private var lastToast = 0L
+    private fun toast(msg: String) {
+        if (SystemClock.uptimeMillis() - lastToast < 3000) return
+        lastToast = SystemClock.uptimeMillis(); Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+    private fun until() = Lock.hhmm(Lock.outEnd(this))
+
+    private fun leaveApp(pkg: String) {
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        toast("${Lock.label(this, pkg)} is locked out until ${until()}")
+    }
+
+    private var browsers = emptySet<String>() to 0L
+    /** Apps that open web links (their address bar is checked during a lockout). */
+    private fun browser(pkg: String): Boolean {
+        if (SystemClock.uptimeMillis() - browsers.second > 60_000 || browsers.second == 0L)
+            browsers = packageManager.queryIntentActivities(Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")),
+                android.content.pm.PackageManager.MATCH_ALL).map { it.activityInfo.packageName }.toSet() to SystemClock.uptimeMillis()
+        return pkg in browsers.first
+    }
+
+    private var lastCheck = 0L
+    /** On a blocked site: go back (out of the page, or out of the tab if it has no history). */
+    private fun checkUrl(pkg: String) {
+        if (SystemClock.uptimeMillis() - lastCheck < 400) return
+        lastCheck = SystemClock.uptimeMillis()
+        val root = rootInActiveWindow ?: return
+        val bar = URL_BARS.firstNotNullOfOrNull { root.findAccessibilityNodeInfosByViewId("$pkg:id/$it").firstOrNull() } ?: return
+        if (bar.isFocused) return  // typing an address: not on the page yet
+        val host = bar.text?.toString()?.trim()?.substringAfter("://")?.substringBefore('/')?.substringBefore('?')?.substringBefore(':') ?: return
+        if (' ' in host || '.' !in host) return
+        if (Lock.blockedSite(this, host)) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            toast("$host is locked out until ${until()}")
+        }
+    }
+
+    companion object {
+        // Address bar view ids: Chromium-based browsers, then Firefox-based ones.
+        val URL_BARS = listOf("url_bar", "mozac_browser_toolbar_url_view", "url_bar_title")
+    }
 }
 
 class LockActivity : Activity() {
@@ -262,6 +367,25 @@ class MainActivity : Activity() {
             setOnClickListener {
                 val m = mins.text.toString().toLongOrNull() ?: return@setOnClickListener
                 Lock.start(this@MainActivity, System.currentTimeMillis() / 1000 + m * 60, true); finish()
+            }
+        })
+
+        text("Lockout", 20f)
+        val list = Lock.outList(this)
+        text(when {
+            Lock.outActive(this) -> "Locked out until ${Lock.hhmm(Lock.outEnd(this))}: ${Lock.outItems(this).joinToString(", ")}. You can make it longer."
+            list.isEmpty() -> "Blocks just the sites and apps on your list; everything else keeps working. Pick them on the laptop with `lockdown lockout edit`."
+            else -> "Blocks just these, everything else keeps working: ${list.joinToString(", ")}. Change the list on the laptop with `lockdown lockout edit`."
+        })
+        val outMins = EditText(this).apply { setText("120"); inputType = InputType.TYPE_CLASS_NUMBER; hint = "minutes" }
+        root.addView(outMins)
+        root.addView(Button(this).apply {
+            text = if (Lock.topic(this@MainActivity) != null) "Start lockout (phone + laptop)" else "Start lockout"
+            setOnClickListener {
+                val m = outMins.text.toString().toLongOrNull() ?: return@setOnClickListener
+                if (Lock.outList(this@MainActivity).isEmpty() && !Lock.outActive(this@MainActivity)) { show("Your lockout list is empty: set it on the laptop."); return@setOnClickListener }
+                Lock.lockout(this@MainActivity, System.currentTimeMillis() / 1000 + m * 60, emptySet(), true)
+                show("Locked out until ${Lock.hhmm(Lock.outEnd(this@MainActivity))}.")
             }
         })
 

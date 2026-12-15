@@ -1,0 +1,8 @@
+# Blocked during a lockout, one per line: a site (x.com also blocks its subdomains) or an app
+# (a laptop window class or an Android package). Change with `lockdown lockout edit`.
+x.com
+youtube.com
+instagram.com
+reddit.com
+tiktok.com
+facebook.com

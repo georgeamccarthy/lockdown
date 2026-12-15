@@ -6,6 +6,10 @@
   lockdown net <min>       block the internet except ~/.config/lockdown/allow.txt
   lockdown both <min>      focus + net
   lockdown session <min>   focus session: only this workspace's programs + open browser tabs
+  lockdown lockout [<min>]  block the sites and apps in lockout.txt on the laptop and phone (no min: pick, then start)
+  lockdown lockout edit     choose them from your most-used sites and apps (Track Everything)
+  lockdown lockout top [days]           your most-used sites and apps, and which are blocked
+  lockdown lockout list|add|remove ...  show or change the list (during a lockout you can only add)
   lockdown status          show what's locked
   lockdown bedtime         show the bedtime window
   lockdown bedtime HH:MM-HH:MM          change it on the laptop and the phone
@@ -15,7 +19,7 @@
 
 Settings: ~/.config/lockdown/config.json (see config.example.json).
 """
-import itertools, json, os, subprocess, sys, threading, time, urllib.parse, urllib.request
+import itertools, json, os, re, subprocess, sys, threading, time, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import browser_tabs
 
@@ -23,6 +27,8 @@ CONFIG = os.path.expanduser("~/.config/lockdown/config.json")
 STATE = os.path.expanduser("~/.local/state/lockdown/state.json")
 ALLOW = os.path.expanduser("~/.config/lockdown/allow.txt")
 FOCUS_ALLOW = os.path.expanduser("~/.config/lockdown/focus-allow.txt")
+LOCKOUT = os.path.expanduser("~/.config/lockdown/lockout.txt")
+OUT_STATE = os.path.expanduser("~/.local/state/lockdown/lockout.json")  # {"end", "items", "jailed": {addr: ws}}
 FOCUS_LIST = os.path.expanduser("~/.local/state/lockdown/focus-urls.list")
 QUEUE = os.path.expanduser("~/.local/state/lockdown/held.jsonl")  # browser opens held until the lockdown ends
 PEERS = os.path.expanduser("~/.local/state/lockdown/peers")  # devices that have confirmed a lock (see check_ack)
@@ -51,12 +57,13 @@ def load_config():
     fm = c.get("file_manager") or next((k for k, v in FILE_MANAGERS.items() if os.path.exists(v["bin"])), "nautilus")
     return {"server": c.get("server", "https://ntfy.sh").rstrip("/"), "topic": c.get("topic"),
             "device": c.get("device", "laptop"), "browser": BROWSERS.get(b, BROWSERS["chromium"]),
-            "files": FILE_MANAGERS.get(fm, FILE_MANAGERS["nautilus"])}
+            "files": FILE_MANAGERS.get(fm, FILE_MANAGERS["nautilus"]),
+            "track": (c.get("track_server", "").rstrip("/"), c.get("track_token"))}
 
 
 CFG = load_config()
 TOPIC, SERVER, DEVICE = CFG["topic"], CFG["server"], CFG["device"]
-BROWSER, FILES = CFG["browser"], CFG["files"]
+BROWSER, FILES, TRACK = CFG["browser"], CFG["files"], CFG["track"]
 
 # State: {"end": epoch, "keys": bool, "net": bool,
 #         "session": {"ws", "classes", "known", "jailed": {addr: ws}, "last_ok"} for focus sessions,
@@ -146,7 +153,7 @@ def start(end, keys=True, net=False, broadcast=True, session=None):
         notify("Lockdown", "A lockdown is already running."); return
     save({"end": end, "keys": keys, "net": net, "session": session,
           "win": active_window().get("address") if keys else None})
-    if session: root("policy-on", data=open(FOCUS_LIST).read()); workspace_keys(False)
+    if session: apply_policy(); workspace_keys(False)
     if keys: fullscreen()
     if keys: keys_lock()
     if net: net_on()
@@ -230,10 +237,10 @@ def open_downloads():
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def hide_jail():
+def hide_jail(name="focusjail"):
     try: shown = [m["specialWorkspace"]["name"] for m in json.loads(run("hyprctl", "-j", "monitors").stdout)]
     except Exception: return
-    if "special:focusjail" in shown: hl('hl.dispatch(hl.dsp.workspace.toggle_special("focusjail"))')
+    if "special:" + name in shown: hl(f'hl.dispatch(hl.dsp.workspace.toggle_special({lua_str(name)}))')
 
 
 def focus_addr(addr): hl(f'hl.dispatch(hl.dsp.focus({{ window = {lua_str("address:" + addr)} }}))')
@@ -301,7 +308,7 @@ def workspace_keys(on):
 
 def end_session(s):
     workspace_keys(True)
-    root("policy-off")
+    apply_policy()  # back to just the lockout's sites, if one is running
     f = s.get("session") or {}
     for a, ws in f.get("jailed", {}).items():
         focus_addr(a); hl(f'hl.dispatch(hl.dsp.window.move({{ workspace = {lua_str(str(ws))} }}))')
@@ -325,6 +332,253 @@ def pick_workspaces():
         if not c: return None
         if c.startswith("Start"): return chosen
         chosen.append(int(c.split("\t")[0].split()[-1]))
+
+
+# ---- lockout: block chosen sites and apps everywhere (everything else stays usable) ----
+
+# A site and its apps count as one entry: blocking any of them blocks them all.
+GROUPS = [
+    ("x.com", "twitter.com", "com.twitter.android"),
+    ("youtube.com", "youtu.be", "com.google.android.youtube"),
+    ("instagram.com", "com.instagram.android"),
+    ("reddit.com", "redd.it", "com.reddit.frontpage"),
+    ("tiktok.com", "com.zhiliaoapp.musically"),
+    ("facebook.com", "com.facebook.katana"),
+    ("linkedin.com", "com.linkedin.android"),
+    ("discord.com", "discord", "com.discord"),
+    ("twitch.tv", "tv.twitch.android.app"),
+    ("whatsapp.com", "com.whatsapp"),
+    ("netflix.com", "com.netflix.mediaclient"),
+    ("bsky.app", "xyz.blueskyweb.app"),
+    ("threads.com", "threads.net", "com.instagram.barcelona"),
+]
+# Never suggested: browsers, terminals, launchers and system UI (blocking them blocks everything).
+NOT_SINKS = {"newtab", "localhost", "android", "com.android.systemui", "com.android.settings", "extensions",
+             "helium", "chromium", "google-chrome", "firefox", "io.github.jqssun.helium", "com.android.chrome",
+             "org.mozilla.firefox", "org.mozilla.fenix", "com.mitchellh.ghostty", "alacritty", "kitty", "foot",
+             "org.wezfurlong.wezterm", "dev.georgeamccarthy.lockdown"}
+ITEM = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
+LOCKOUT_HEADER = ("# Blocked during a lockout, one per line: a site (x.com also blocks its subdomains) or an app\n"
+                  "# (a laptop window class or an Android package). Change with `lockdown lockout edit`.\n")
+
+
+def norm(x):
+    """A URL, host, laptop window class or Android package -> a list entry (or None)."""
+    x = x.strip().lower()
+    if "://" in x: x = urllib.parse.urlsplit(x).hostname or ""
+    m = re.match(r"chrome-(.+?)__", x)  # a browser web app's window class: its site
+    if m: x = m.group(1)
+    for p in ("www.", "m.", "mobile."):
+        if x.startswith(p) and x.count(".") > 1: x = x[len(p):]
+    return x if ITEM.fullmatch(x) else None
+
+
+def group(x):
+    """The name a group goes by (its first entry) for any of its entries or their subdomains; else x."""
+    return next((g[0] for g in GROUPS if any(x == i or x.endswith("." + i) for i in g)), x)
+
+
+def expand(items):
+    """List entries plus the rest of their groups: everything that actually gets blocked."""
+    return list(dict.fromkeys(i for x in items for i in next((g for g in GROUPS if x in g), (x,))))
+
+
+def infra(e): return e in NOT_SINKS or e == BROWSER["class"] or "launcher" in e or e.startswith("org.omarchy.")
+
+
+def say(msg):
+    if sys.stdout.isatty(): print(msg)
+    else: notify("Lockout", msg)
+
+
+def out_state():
+    try: return json.load(open(OUT_STATE))
+    except Exception: return {"end": 0}
+
+
+def out_save(o):
+    os.makedirs(os.path.dirname(OUT_STATE), exist_ok=True)
+    tmp = OUT_STATE + ".tmp"; json.dump(o, open(tmp, "w")); os.replace(tmp, OUT_STATE)
+
+
+def out_active(o): return time.time() < o.get("end", 0)
+
+
+def lockout_list(): return list(dict.fromkeys(n for n in map(norm, read_list(LOCKOUT)) if n))
+
+
+def wire(items):
+    """Items as the comma-separated last word of an OUT message (ntfy messages are at most 4 KB)."""
+    out = ""
+    for i in items:
+        if len(out) + len(i) > 3500: break
+        out += ("," if out else "") + i
+    return out or "-"
+
+
+def apply_policy():
+    """One browser policy for whatever is running: a focus session's allowed pages and/or a lockout's blocked sites."""
+    lines = []
+    if active(s := state()) and s.get("session"): lines += read_list(FOCUS_LIST)
+    if out_active(o := out_state()): lines += ["!" + i for i in o["items"]]
+    if lines: root("policy-on", data="\n".join(lines) + "\n")
+    else: root("policy-off")
+
+
+def save_lockout_list(items):
+    """Write the list and send it to the phone. During a lockout nothing can come off it."""
+    items = list(dict.fromkeys(items))
+    o = out_state()
+    if out_active(o):
+        kept = [i for i in lockout_list() if group(i) not in {group(x) for x in items}]
+        if kept:
+            say(f"Can't unblock during a lockout (until {hhmm(o['end'])}): {', '.join(kept)}")
+            items += kept
+    with open(LOCKOUT, "w") as f: f.write(LOCKOUT_HEADER + "".join(i + "\n" for i in items))  # (through a symlink too)
+    if out_active(o):
+        o["items"] = list(dict.fromkeys(o["items"] + expand(items))); out_save(o); apply_policy()
+    post(f"OUT {o['end'] if out_active(o) else 0} {DEVICE} {wire(expand(items))}")
+    return items
+
+
+def start_lockout(end, extra=(), broadcast=True):
+    """Block the list (plus `extra`, e.g. what the phone sent) until `end`. A running lockout can only grow."""
+    o = out_state()
+    items = expand(lockout_list() + [n for n in map(norm, extra) if n and n != "-"])
+    if not items:
+        say("Nothing to block yet: pick sites and apps with `lockdown lockout edit`."); return
+    if out_active(o):
+        if end <= o["end"] and set(items) <= set(o["items"]): return  # already covered (e.g. a replayed message)
+        end, items = max(end, o["end"]), list(dict.fromkeys(o["items"] + items))
+    out_save({"end": end, "items": items, "jailed": o.get("jailed", {}) if out_active(o) else {}})
+    apply_policy()
+    names = list(dict.fromkeys(map(group, items)))
+    say(f"Locked out until {hhmm(end)}: {', '.join(names[:6])}{'…' if len(names) > 6 else ''}")
+    log("lockout", end=hhmm(end), items=items)
+    if broadcast: post(f"OUT {end} {DEVICE} {wire(items)}")
+
+
+def lockout_tick(o):
+    """Move windows of blocked apps out of sight (not closed, nothing lost) until the lockout ends."""
+    blocked, jailed = set(o["items"]), o.setdefault("jailed", {})
+    wins, back, changed = clients(), None, False
+    for c in wins:
+        if (c.get("class") or "").lower() not in blocked: continue
+        ws = c.get("workspace") or {}
+        if ws.get("name") == "special:lockout": continue
+        if back is None: back = active_window().get("address")
+        jailed[c["address"]] = ws_id(c) if (ws_id(c) or 0) > 0 else ws.get("name")
+        log("lockout-jail", cls=c["class"], title=c.get("title", "")[:120])
+        focus_addr(c["address"]); hl('hl.dispatch(hl.dsp.window.move({ workspace = "special:lockout" }))')
+        notify("Lockout", f"{c['class']} is locked out until {hhmm(o['end'])}.")
+        changed = True
+    if back and back not in jailed: focus_addr(back)
+    addrs = {c["address"] for c in wins}
+    if any(a not in addrs for a in jailed):
+        o["jailed"] = {a: w for a, w in jailed.items() if a in addrs}; changed = True
+    if o["jailed"]: hide_jail("lockout")
+    return changed
+
+
+def end_lockout(o):
+    for a, ws in o.get("jailed", {}).items():
+        focus_addr(a); hl(f'hl.dispatch(hl.dsp.window.move({{ workspace = {lua_str(str(ws))} }}))')
+    hide_jail("lockout")
+    out_save({"end": 0})
+    apply_policy()
+    log("lockout-end"); notify("Lockout over", "Sites and apps unblocked.")
+
+
+def time_sinks(days=30):
+    """Your most-used sites and apps over the last `days` from Track Everything: [(entry, hours, {machine: hours})]."""
+    server, token = TRACK
+    if not (server and token): raise RuntimeError(f"set track_server and track_token in {CONFIG}")
+    now = int(time.time() * 1000)
+    req = urllib.request.Request(f"{server}/api/rollup?from={now - days * 86_400_000}&to={now}",
+                                 headers={"Authorization": f"Bearer {token}", "User-Agent": "lockdown"})
+    d = json.load(urllib.request.urlopen(req, timeout=20))
+    machine = {x["id"]: x.get("machine") or x["id"] for x in d["devices"]}
+    web, total = {}, {}
+    for did, kind, k, _, ms in d["rows"]:
+        if kind == "app" and k.lower().startswith("chrome-"): continue  # browser web apps: their pages are counted as web time
+        e = norm(k or "")
+        if not e or infra(e): continue
+        e, m = group(e), machine.get(did, did)
+        if kind == "web": web[did, e] = web.get((did, e), 0) + ms
+        else: total.setdefault(e, {})[m] = total.get(e, {}).get(m, 0) + ms
+    # Several extensions on one machine (two installs in one browser) see the same tabs: count the busiest.
+    best = {}
+    for (did, e), ms in web.items(): best[machine.get(did, did), e] = max(best.get((machine.get(did, did), e), 0), ms)
+    for (m, e), ms in best.items(): total.setdefault(e, {})[m] = total.get(e, {}).get(m, 0) + ms
+    rows = [(e, sum(v.values()) / 3.6e6, {m: ms / 3.6e6 for m, ms in v.items()}) for e, v in total.items()]
+    return sorted(rows, key=lambda r: -r[1])
+
+
+def hrs(h): return f"{h:.1f}h" if h < 10 else f"{h:.0f}h"
+
+
+def print_top(days=30, n=40):
+    on = {group(i) for i in lockout_list()}
+    try: sinks = time_sinks(days)
+    except Exception as e: sys.exit(f"Couldn't read Track Everything: {e}")
+    print(f"Most used, last {days} days (● = blocked in a lockout):")
+    for e, h, per in sinks[:n]:
+        print(f"  {'●' if e in on else ' '} {hrs(h):>6}  {e:32} {' · '.join(f'{m} {hrs(v)}' for m, v in sorted(per.items(), key=lambda x: -x[1]))}")
+
+
+def edit_lockout():
+    """Toggle sites and apps on the list, starting from your most-used ones."""
+    items = lockout_list()
+    try: sinks = time_sinks()
+    except Exception as e: sinks = []; notify("Lockout", f"Couldn't read Track Everything ({e}): showing just your list.")
+    hours = {e: h for e, h, _ in sinks}
+    shown = [e for e, _, _ in sinks[:30]]
+    while True:
+        on = {group(i) for i in items}
+        keys = shown + [g for g in dict.fromkeys(map(group, items)) if g not in shown]
+        opts = [f"󰄬\tDone\t{len(on)} blocked" if on else "󰄬\tDone\tNothing blocked yet"]
+        opts += [f"{'󰄲' if k in on else '󰄱'}\t{k}\t{hrs(hours[k]) + ' in 30 days' if k in hours else 'on your list'}" for k in keys]
+        opts.append("󰐕\tAdd…\tA site (example.com) or an app (window class or Android package)")
+        c = pick("Lockout list (pick to toggle)", *opts)
+        k = c.split("\t")[0]
+        if not c or k == "Done": break
+        if k == "Add…":
+            new = norm(ask_text("Site or app to block") or "")
+            if new and group(new) not in shown: shown.append(group(new))
+            if new: items.append(new)
+        elif k in on: items = [i for i in items if group(i) != k]
+        else: items.append(k)
+    return save_lockout_list(items)
+
+
+def lockout_menu():
+    while True:
+        o, items = out_state(), lockout_list()
+        names = list(dict.fromkeys(map(group, items)))
+        what = (", ".join(names[:5]) + ("…" if len(names) > 5 else "")) if names else "Nothing on the list yet"
+        c = pick("Lockout", f"󰐊\t{'Extend' if out_active(o) else 'Start'}\t{what}",
+                 "󰏫\tEdit list\tPick from your most-used sites and apps")
+        if not c: return
+        if c.startswith("Edit"): edit_lockout(); continue
+        if not items: edit_lockout(); continue
+        break
+    t = pick("How long?", "60 min", "120 min", "240 min", "480 min", "Custom…")
+    if not t: return
+    mins = ask_text("Minutes") if t.startswith("Custom") else t.split()[0]
+    if mins.isdigit(): start_lockout(int(time.time()) + int(mins) * 60)
+
+
+def lockout_cmd(a):
+    if not a: lockout_menu()
+    elif a[0].isdigit(): start_lockout(int(time.time()) + int(a[0]) * 60)
+    elif a[0] == "edit": edit_lockout()
+    elif a[0] == "list": print("\n".join(lockout_list()) or "(empty: add with `lockdown lockout edit` or `lockdown lockout add x.com`)")
+    elif a[0] == "add" and a[1:]: save_lockout_list(lockout_list() + [n for n in map(norm, a[1:]) if n])
+    elif a[0] == "remove" and a[1:]:
+        gone = {group(n) for n in map(norm, a[1:]) if n}
+        save_lockout_list([i for i in lockout_list() if group(i) not in gone])
+    elif a[0] == "top": print_top(int(a[1]) if len(a) > 1 and a[1].isdigit() else 30)
+    else: print(__doc__)
 
 
 # ---- holding browser opens ----
@@ -381,9 +635,11 @@ def picker():
                 "󰄉\tFocus session\tOnly this workspace's programs and open tabs",
                 "󰈈\tFocus\tStay on the current window",
                 "󰖪\tInternet block\tOnly the allowlist",
-                "󰒃\tFocus + internet block\tBoth")
+                "󰒃\tFocus + internet block\tBoth",
+                "󰂭\tLockout\tBlock your time sinks (X, YouTube…) on laptop + phone")
     if not mode: return
     mode = mode.split("\t")[0]
+    if mode == "Lockout": lockout_menu(); return
     ws = None
     if mode == "Focus session":
         ws = pick_workspaces()
@@ -400,8 +656,15 @@ def picker():
 
 
 def status():
+    o = out_state()
+    out = f"Locked out of {len(o['items'])} sites/apps until {hhmm(o['end'])}" if out_active(o) else None
+    lock = lockdown_status()
+    return "\n".join(filter(None, [lock, out])) or "Not locked"
+
+
+def lockdown_status():
     s = state()
-    if not active(s): return "Not locked"
+    if not active(s): return None
     if s.get("session"):
         return f"Focus session on workspace {', '.join(map(str, s['session']['ws']))} until {hhmm(s['end'])}, {int((s['end'] - time.time()) // 60)} min left"
     parts = [x for x, on in (("keys", s.get("keys")), ("internet", s.get("net"))) if on]
@@ -476,6 +739,11 @@ def pair():
 def enforce():
     was, last_net = None, 0
     while True:
+        o = out_state()
+        if out_active(o):
+            if lockout_tick(o):
+                cur = out_state(); cur["jailed"] = o["jailed"]; out_save(cur)  # keep items a concurrent `lockdown` call added
+        elif o.get("end"): end_lockout(o)
         s = state()
         if active(s):
             if s.get("keys"):
@@ -524,6 +792,12 @@ def listen():
                     if m.get("event") != "message": continue
                     since = m.get("id", since)
                     p = m.get("message", "").split()
+                    if len(p) == 4 and p[0] == "OUT" and p[1].isdigit():  # OUT <end, 0 = list only> <device> <a,b,...>
+                        t = int(p[1])
+                        if p[2] == DEVICE:
+                            if t > time.time(): threading.Thread(target=check_ack, args=(t,), daemon=True).start()
+                        elif t > time.time(): start_lockout(t, extra=p[3].split(","), broadcast=False)
+                        continue
                     if len(p) != 3 or not p[1].isdigit(): continue
                     t = int(p[1])
                     if p[0] == "ACK" and p[2] != DEVICE:
@@ -547,8 +821,8 @@ def main():
     mins = lambda: int(time.time()) + int(a[1]) * 60
     if cmd == "menu": picker()
     elif cmd == "daemon":
-        if not active(state()):
-            net_off(); root("policy-off")
+        if not active(state()): net_off()
+        apply_policy()
         threading.Thread(target=listen, daemon=True).start(); enforce()
     elif cmd == "status": print(status())
     elif cmd == "pair": pair()
@@ -558,6 +832,7 @@ def main():
     elif cmd == "net" and len(a) > 1: start(mins(), keys=False, net=True)
     elif cmd == "both" and len(a) > 1: start(mins(), keys=True, net=True)
     elif cmd == "session" and len(a) > 1: start_session([active_ws()], mins())
+    elif cmd == "lockout": lockout_cmd(a[1:])
     elif cmd.isdigit(): start(int(time.time()) + int(cmd) * 60, keys=True)
     else: print(__doc__)
 

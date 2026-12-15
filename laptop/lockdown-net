@@ -2,12 +2,13 @@
 # Root helper, run by `lockdown` through sudo (see install.sh for the sudoers rule).
 #   lockdown-net on < allowlist     block outgoing traffic except loopback, LAN, Tailscale, DNS and the list
 #   lockdown-net off
-#   lockdown-net policy-on < urls   limit Chromium/Helium to the listed pages (managed policy, reloaded live)
+#   lockdown-net policy-on < urls   limit Chromium/Helium/Chrome to the listed pages, and/or block !sites (managed policy, reloaded live)
 #   lockdown-net policy-off
 #   lockdown-net bedtime HH:MM-HH:MM [UNTIL]   set the bedtime window; with UNTIL (epoch) it only overrides it until then
 # Lists come on stdin, one entry per line, never as a path: this runs as root and must not read files for the caller.
 set -euo pipefail
-POLICY=/etc/chromium/policies/managed/lockdown-focus.json
+# Chromium/Helium, and Chrome when it is installed.
+POLICIES=(/etc/chromium/policies/managed/lockdown-focus.json /etc/opt/chrome/policies/managed/lockdown-focus.json)
 case "${1-}" in
   on)
     list=$(head -c 65536 | head -500 | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
@@ -42,19 +43,28 @@ NFT
     ;;
   off) nft delete table inet lockdown 2>/dev/null || true ;;
   policy-on)
-    # host, host/path or file:// URL per line. Only URL-ish characters are accepted.
-    entries=$(head -c 65536 | grep -E '^[A-Za-z0-9._:/%?=&~+@-]+$' | head -200 | jq -R . | jq -sc . || echo '[]')
-    install -d -m755 "$(dirname "$POLICY")"
-    jq -n --argjson allow "$entries" '{
-      URLBlocklist: ["*", "chrome://*", "helium://*", "view-source:*", "devtools://*"],
-      URLAllowlist: ($allow + ["chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai"]),
-      DeveloperToolsAvailability: 2,
-      IncognitoModeAvailability: 1,
-      BrowserGuestModeEnabled: false
-    }' > "$POLICY.tmp"
-    chmod 644 "$POLICY.tmp"
-    mv "$POLICY.tmp" "$POLICY" ;;
-  policy-off) rm -f "$POLICY" ;;
+    # One entry per line: host, host/path or file:// URL to allow (focus session; everything else is then blocked),
+    # or !host to block (lockout). Only URL-ish characters are accepted.
+    input=$(head -c 65536 | tr -d '\r')
+    allow=$( { grep -v '^!' <<<"$input" || true; } | { grep -E '^[A-Za-z0-9._:/%?=&~+@-]+$' || true; } | head -200 | jq -R . | jq -sc .)
+    block=$( { sed -n 's/^!//p' <<<"$input"; } | { grep -E '^[A-Za-z0-9._-]+$' || true; } | head -300 | jq -R . | jq -sc .)
+    if [[ $allow != "[]" ]]; then
+      policy=$(jq -n --argjson allow "$allow" '{
+        URLBlocklist: ["*", "chrome://*", "helium://*", "view-source:*", "devtools://*"],
+        URLAllowlist: ($allow + ["chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai"]),
+        DeveloperToolsAvailability: 2,
+        IncognitoModeAvailability: 1,
+        BrowserGuestModeEnabled: false
+      }')
+    else
+      policy=$(jq -n --argjson block "$block" '{URLBlocklist: $block, BrowserGuestModeEnabled: false}')
+    fi
+    for f in "${POLICIES[@]}"; do
+      [[ $f == /etc/opt/chrome/* && ! -d /opt/google/chrome ]] && continue
+      install -d -m755 "$(dirname "$f")"
+      printf '%s\n' "$policy" > "$f.tmp"; chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
+    done ;;
+  policy-off) rm -f "${POLICIES[@]}" ;;
   bedtime)
     re='^([01][0-9]|2[0-3]):[0-5][0-9]$'; w=${2-}; until=${3-}
     [[ ${w%-*} =~ $re && ${w#*-} =~ $re ]] || { echo "bedtime must look like 23:00-08:45" >&2; exit 2; }

@@ -10,6 +10,8 @@
     <queries>
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
         <intent><action android:name="android.intent.action.SHOW_ALARMS" /></intent>
+        <!-- Browsers: their address bar is checked during a lockout. -->
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="https" /></intent>
     </queries>
     <application android:label="Lockdown" android:icon="@android:drawable/ic_lock_lock">
         <activity android:name=".MainActivity" android:exported="true">

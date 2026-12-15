@@ -10,11 +10,12 @@ Concentration software for [Omarchy](https://omarchy.org) laptops and Android ph
 - **Focus**: the current window goes fullscreen and every keybinding is off until the time is up.
 - **Internet block**: all outgoing traffic is dropped except your LAN, Tailscale, DNS and the hosts in `allow.txt`. The keyboard stays usable.
 - **Focus + internet block**: both.
+- **Lockout**: the opposite of a focus session. Instead of choosing what you *can* use, block your time sinks (X, YouTube, Instagram, Minecraft…) on the laptop and phone and leave everything else working. Pick them from a list ranked by how much time you actually spend on each (from Track Everything, see [Lockout list](#lockout-list), if you use it). Lockouts run alongside the other modes, so you can be locked out of X all day and still start focus sessions. During a lockout the list can only grow.
 - **Bedtime** (optional): the laptop powers off every night inside a window you choose, with warnings 15, 5 and 1 minute before.
 
 Links other apps try to open during a lockdown are held and opened when it ends, so nothing can pull you out of the locked window.
 
-**On the phone**: a black lock screen with a countdown. Only your Phone, Messages, Clock, Google Keep, Recorder, Claude and pm apps and your keyboards work (each has a button on the lock screen); anything else bounces back to the lock screen and the notification shade is closed (so Settings is out of reach). Bedtime applies to the phone too. Starting a lockdown on the phone locks the laptop, and the other way round.
+**On the phone**: a black lock screen with a countdown. Only your Phone, Messages, Clock, Google Keep, Recorder, Claude and pm apps and your keyboards work (each has a button on the lock screen); anything else bounces back to the lock screen and the notification shade is closed (so Settings is out of reach). Bedtime applies to the phone too. Starting a lockdown on the phone locks the laptop, and the other way round. A lockout started on either one applies to both straight away.
 
 ## Requirements
 
@@ -57,6 +58,10 @@ lockdown session <min>   focus session on the current workspace
 lockdown focus <min>     lock the current window
 lockdown net <min>       block the internet
 lockdown both <min>      focus + internet block
+lockdown lockout [min]   block your lockout list on laptop + phone (no minutes: pick, then start)
+lockdown lockout edit    choose what's on it, from your most-used sites and apps
+lockdown lockout top     your most-used sites and apps (Track Everything), ● = on the list
+lockdown lockout add|remove|list ...
 lockdown status          what's locked and for how long
 lockdown pair            QR code for the phone app
 lockdown bedtime HH:MM-HH:MM            change bedtime on the laptop and phone
@@ -72,6 +77,11 @@ Everything lives in `~/.config/lockdown/`:
 | `config.json` | `topic` (the private sync channel, generated at install), `server` (ntfy server), `browser` (`chromium` or `helium`), `file_manager` (`nautilus` or `strata`) |
 | `allow.txt` | Hosts, IPs or CIDR ranges reachable during an internet block |
 | `focus-allow.txt` | Sites always allowed in a focus session (host for a whole site, host/path for one page) |
+| `lockout.txt` | Blocked during a lockout: sites (`x.com`, subdomains included) and apps (a laptop window class like `com.mojang.minecraft`, or an Android package like `com.instagram.android`). A site and its app count as one (`x.com` also blocks `twitter.com` and the X app). |
+
+### Lockout list
+
+`lockdown lockout edit` toggles entries in a menu. With a Track Everything server (my self-hosted screen-time tracker; anything that answers its `GET /api/rollup?from=&to=` with `{devices, rows: [[device_id, "web"|"app", host-or-app, hour, ms]]}` works) it starts from your most-used sites and apps over the last 30 days across both devices: set `track_server` and `track_token` (a read-only `viewer` device token) in `config.json`. Without it the menu shows your list and an Add… entry. Browsers, terminals, launchers and system UI are never suggested.
 
 Bedtime: `lockdown bedtime 23:30-06:30` sets it on the laptop and sends it to the phone over the sync channel (no cable). `lockdown bedtime tonight 00:00` moves it for one night only. The phone ignores changes during a lockdown. Restart the service after editing `config.json`: `systemctl --user restart lockdown`.
 
@@ -79,6 +89,7 @@ Bedtime: `lockdown bedtime 23:30-06:30` sets it on the laptop and sends it to th
 
 - **Keybindings off**: an empty Hyprland submap swallows every binding. The `lockdown daemon` user service re-enters it if anything drops it, keeps the locked window focused and fullscreen, and lifts everything at the end.
 - **Focus sessions**: the allowed sites are read from the browser's session file and written as a Chromium managed policy (`/etc/chromium/policies/managed/lockdown-focus.json`) that blocks everything else, plus `chrome://` pages, devtools and incognito. Workspace keys are unbound for the session and restored with `hyprctl reload`. Other programs' windows go to a hidden special workspace.
+- **Lockout**: blocked sites go into the same managed policy as `URLBlocklist` entries (Chrome's policy directory too, if it's installed). Windows of blocked apps go to a hidden special workspace (`special:lockout`) and come back when it ends. The phone sends blocked apps to the home screen and, in a browser, reads the address bar through the accessibility service and goes back off blocked sites. Sync message: `OUT <end-time> <device> <a,b,...>` (end time 0 just updates the phone's copy of the list).
 - **Internet block**: an `nftables` table (`inet lockdown`) that rejects outgoing traffic except the allowlist, re-resolved every 2 minutes.
 - **Root helper**: `/usr/local/bin/lockdown-net` is the only thing that runs as root. It takes its lists on stdin, accepts only hostname/IP/URL-shaped lines, and never reads a file it's given.
 - **Sync**: plain-text messages (`LOCK <end-time> <device>`, which the phone answers with `ACK <end-time> <device>`) on a [ntfy](https://ntfy.sh) topic. Both sides reconnect with the last message they saw, so a lockdown sent while one was offline still arrives. The topic name is the only secret: keep the `lockdown pair` link private, since anyone who has it can lock your devices (they can't unlock them or read anything). If a paired phone doesn't confirm a lockdown within two minutes, the laptop shows a warning. To use your own ntfy server, set `server` in `config.json` and pair again.

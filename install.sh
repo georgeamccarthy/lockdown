@@ -44,7 +44,7 @@ if [[ ! -e $CONF/config.json ]]; then
   chmod 600 "$CONF/config.json"
   echo "   created config.json (browser: $browser, file manager: $files, new private sync topic: pair the phone again with `lockdown pair`)"
 fi
-for f in allow.txt focus-allow.txt; do [[ -e $CONF/$f ]] || cp "$REPO/config/$f" "$CONF/$f"; done
+for f in allow.txt focus-allow.txt lockout.txt; do [[ -e $CONF/$f ]] || cp "$REPO/config/$f" "$CONF/$f"; done
 
 say "Installing the root helper (internet block, browser site policy) + sudoers rule"
 sudo install -o root -g root -m755 "$REPO/laptop/lockdown-net" /usr/local/bin/lockdown-net

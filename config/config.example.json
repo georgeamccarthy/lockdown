@@ -3,5 +3,7 @@
   "topic": "lockdown-REPLACE-WITH-A-LONG-RANDOM-STRING",
   "device": "laptop",
   "browser": "helium",
-  "file_manager": "nautilus"
+  "file_manager": "nautilus",
+  "track_server": "",
+  "track_token": ""
 }
