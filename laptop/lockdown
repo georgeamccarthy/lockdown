@@ -768,12 +768,6 @@ def enforce():
         time.sleep(1)
 
 
-def ask_join(t, frm):
-    r = run("notify-send", "-u", "critical", "-A", "lock=Lock laptop too", "--wait",
-            f"Lockdown started on {frm}", f"Lock this laptop until {hhmm(t)}?")
-    if r.stdout.strip() == "lock" and t > time.time(): start(t, keys=True, broadcast=False)
-
-
 ACKED = set()
 
 
@@ -816,7 +810,7 @@ def listen():
                         if t > time.time(): threading.Thread(target=check_ack, args=(t,), daemon=True).start()
                         continue
                     if t > time.time() and not active(state()):
-                        threading.Thread(target=ask_join, args=(t, p[2]), daemon=True).start()
+                        start(t, keys=True, broadcast=False)  # the other device locked: follow at once, no prompt
         except Exception as e:
             print("ntfy stream:", e, file=sys.stderr)
         time.sleep(5)
