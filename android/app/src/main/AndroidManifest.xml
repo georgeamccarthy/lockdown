@@ -16,7 +16,8 @@
         <!-- Browsers: their address bar is checked during a lockout. -->
         <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="https" /></intent>
     </queries>
-    <application android:label="Lockdown" android:icon="@android:drawable/ic_lock_lock">
+    <application android:label="Lockdown" android:icon="@android:drawable/ic_lock_lock"
+        android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

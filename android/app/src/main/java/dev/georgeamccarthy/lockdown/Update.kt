@@ -45,7 +45,7 @@ object Update {
     /** Blocking. Returns what happened, for the start screen. */
     @Synchronized fun check(c: Context): String {
         if (Lock.active(c) || Lock.outActive(c)) return "Updates wait until the lock ends."
-        if (!allowed(c)) return "Allow Lockdown to install apps (button below) so it can update itself."
+        if (!allowed(c)) return "Allow Lockdown to install apps so it can update itself."
         busy = true
         try {
             val latest = get(BASE + "version.txt").use { it.readBytes().toString(Charsets.UTF_8).trim().toLongOrNull() }

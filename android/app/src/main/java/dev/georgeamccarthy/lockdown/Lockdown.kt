@@ -10,24 +10,17 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.InputType
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.provider.Telephony
 import android.telecom.TelecomManager
-import android.view.Gravity
 import android.view.accessibility.AccessibilityEvent
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -300,124 +293,6 @@ class BlockerService : AccessibilityService() {
     companion object {
         // Address bar view ids: Chromium-based browsers, then Firefox-based ones.
         val URL_BARS = listOf("url_bar", "mozac_browser_toolbar_url_view", "url_bar_title")
-    }
-}
-
-class LockActivity : Activity() {
-    private val h = Handler(Looper.getMainLooper())
-    private lateinit var status: TextView
-
-    override fun onCreate(b: Bundle?) {
-        super.onCreate(b)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setBackgroundColor(Color.BLACK); setPadding(64, 64, 64, 64)
-        }
-        status = TextView(this).apply { setTextColor(Color.WHITE); textSize = 28f; gravity = Gravity.CENTER }
-        root.addView(status)
-        // The launcher isn't allowed, so every allowed app needs a button here or it can't be opened.
-        val apps = listOf("Phone" to Lock.dialer(this), "Messages" to Lock.sms(this), "Clock" to Lock.clock(this),
-            "Claude" to "com.anthropic.claude", "pm" to "dev.georgeamccarthy.pm",
-            "Keep" to "com.google.android.keep", "Recorder" to "com.google.android.apps.recorder")
-        for ((label, pkg) in apps)
-            if (pkg != null && packageManager.getLaunchIntentForPackage(pkg) != null) root.addView(Button(this).apply { text = label; setOnClickListener { Lock.launch(this@LockActivity, pkg) } })
-        setContentView(root)
-    }
-
-    private val tick = object : Runnable {
-        override fun run() {
-            val left = Lock.until(this@LockActivity) - System.currentTimeMillis() / 1000
-            if (left <= 0) { finish(); return }
-            val why = if (Lock.bedtimeEnd(this@LockActivity) >= Lock.end(this@LockActivity)) "Bedtime" else "Locked"
-            status.text = "$why until ${Lock.hhmm(Lock.until(this@LockActivity))}\n%d:%02d left\n".format(left / 3600 * 60 + left % 3600 / 60, left % 60)
-            h.postDelayed(this, 1000)
-        }
-    }
-    override fun onResume() { super.onResume(); tick.run() }
-    override fun onPause() { super.onPause(); h.removeCallbacks(tick) }
-    @Deprecated("") override fun onBackPressed() { if (!Lock.active(this)) super.onBackPressed() }
-}
-
-class MainActivity : Activity() {
-    override fun onCreate(b: Bundle?) {
-        super.onCreate(b)
-        Lock.channels(this)
-        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0)
-        startForegroundService(Intent(this, SyncService::class.java))
-        val pm = getSystemService(android.os.PowerManager::class.java)
-        if (!pm.isIgnoringBatteryOptimizations(packageName))
-            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
-        // Pair first, so the catch-up below already reads the new topic.
-        val note = intent?.dataString?.let { Lock.pair(this, it) ?: "Paired with the laptop." }
-        thread { Lock.catchUp(this) }.join(6000) // a laptop lockdown already running? join it instead of picking a time
-        if (Lock.active(this)) { Lock.start(this, Lock.until(this), false); finish(); return }
-        show(note)
-    }
-
-    private fun show(note: String?) {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(64, 160, 64, 64) }
-        fun text(t: String, size: Float = 16f) = root.addView(TextView(this).apply { text = t; textSize = size; setPadding(0, 24, 0, 8) })
-        if (note != null) text(note)
-        if (!Lock.blockerOn(this)) {
-            text("The blocker is off, so lockdowns can't keep you out of other apps. Turn on Lockdown under Accessibility " +
-                "(if it's greyed out: App info → ⋮ → Allow restricted settings, then try again).")
-            root.addView(Button(this).apply { text = "Open Accessibility settings"
-                setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } })
-        }
-        val mins = EditText(this).apply { setText("40"); inputType = InputType.TYPE_CLASS_NUMBER; hint = "minutes" }
-        text(if (Lock.topic(this) != null) "Lock phone + laptop for (minutes):" else "Lock this phone for (minutes):", 20f)
-        root.addView(mins)
-        root.addView(Button(this).apply {
-            text = "Start lockdown"
-            setOnClickListener {
-                val m = mins.text.toString().toLongOrNull() ?: return@setOnClickListener
-                Lock.start(this@MainActivity, System.currentTimeMillis() / 1000 + m * 60, true); finish()
-            }
-        })
-
-        text("Lockout", 20f)
-        val list = Lock.outList(this)
-        text(when {
-            Lock.outActive(this) -> "Locked out until ${Lock.hhmm(Lock.outEnd(this))}: ${Lock.outItems(this).joinToString(", ")}. You can make it longer."
-            list.isEmpty() -> "Blocks just the sites and apps on your list; everything else keeps working. Pick them on the laptop with `lockdown lockout edit`."
-            else -> "Blocks just these, everything else keeps working: ${list.joinToString(", ")}. Change the list on the laptop with `lockdown lockout edit`."
-        })
-        val outMins = EditText(this).apply { setText("120"); inputType = InputType.TYPE_CLASS_NUMBER; hint = "minutes" }
-        root.addView(outMins)
-        root.addView(Button(this).apply {
-            text = if (Lock.topic(this@MainActivity) != null) "Start lockout (phone + laptop)" else "Start lockout"
-            setOnClickListener {
-                val m = outMins.text.toString().toLongOrNull() ?: return@setOnClickListener
-                if (Lock.outList(this@MainActivity).isEmpty() && !Lock.outActive(this@MainActivity)) { show("Your lockout list is empty: set it on the laptop."); return@setOnClickListener }
-                Lock.lockout(this@MainActivity, System.currentTimeMillis() / 1000 + m * 60, emptySet(), true)
-                show("Locked out until ${Lock.hhmm(Lock.outEnd(this@MainActivity))}.")
-            }
-        })
-
-        text("Laptop", 20f)
-        text(if (Lock.topic(this) != null) "Paired. To re-pair, run `lockdown pair` on the laptop and scan the code or paste the link:"
-             else "Not paired. Run `lockdown pair` on the laptop and scan the code with the camera, or paste the link:")
-        val link = EditText(this).apply { hint = "lockdown://pair?..."; setSingleLine() }
-        root.addView(link)
-        root.addView(Button(this).apply { text = "Pair"
-            setOnClickListener { show(Lock.pair(this@MainActivity, link.text.toString()) ?: "Paired with the laptop.") } })
-
-        text("Bedtime", 20f)
-        text("Every night in this window only Phone, Messages and Clock work. HH:MM-HH:MM, blank for none.")
-        val bed = EditText(this).apply { setText(Lock.usualBedtime(this@MainActivity) ?: ""); hint = "00:00-06:00"; setSingleLine() }
-        root.addView(bed)
-        root.addView(Button(this).apply { text = "Save bedtime"
-            setOnClickListener {
-                val v = bed.text.toString().trim()
-                if (v.isNotEmpty() && !Lock.validBed(v)) { show("Bedtime must look like 00:00-06:00."); return@setOnClickListener }
-                Lock.setBedtime(this@MainActivity, v.ifEmpty { null }); show(if (v.isEmpty()) "Bedtime off." else "Bedtime set to $v.")
-            } })
-        text("Updates", 20f)
-        text("Version ${Update.version(this)}. Updates install themselves from GitHub (never during a lockdown or lockout).")
-        if (!Update.allowed(this)) root.addView(Button(this).apply { text = "Allow updates"
-            setOnClickListener { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) } })
-        root.addView(Button(this).apply { text = "Check for updates"
-            setOnClickListener { val a = this@MainActivity; thread { val r = Update.check(a); runOnUiThread { show(r) } } } })
-        setContentView(android.widget.ScrollView(this).apply { addView(root) })
     }
 }
 
