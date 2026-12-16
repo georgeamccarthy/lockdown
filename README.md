@@ -15,7 +15,7 @@ Concentration software for [Omarchy](https://omarchy.org) laptops and Android ph
 
 Links other apps try to open during a lockdown are held and opened when it ends, so nothing can pull you out of the locked window.
 
-**On the phone**: a black lock screen with a countdown. Only your Phone, Messages, Clock, Google Keep, Recorder, Claude and pm apps and your keyboards work (each has a button on the lock screen); anything else bounces back to the lock screen and the notification shade is closed (so Settings is out of reach). Bedtime applies to the phone too. Starting a lockdown on the phone locks the laptop, and the other way round. A lockout started on either one applies to both straight away.
+**On the phone**: a black lock screen with a countdown. Only your Phone, Messages, Clock, Google Keep, Recorder, Waking Up, Claude and pm apps and your keyboards work (each has a button on the lock screen); anything else bounces back to the lock screen and the notification shade is closed (so Settings is out of reach). Bedtime applies to the phone too. Starting a lockdown on the phone locks the laptop, and the other way round. A lockout started on either one applies to both straight away.
 
 ## Requirements
 

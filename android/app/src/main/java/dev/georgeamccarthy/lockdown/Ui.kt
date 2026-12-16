@@ -302,7 +302,8 @@ class LockActivity : Activity() {
         val apps = listOf(Triple("Phone", Lock.dialer(this), Kit.PHONE), Triple("Messages", Lock.sms(this), Kit.MESSAGE),
             Triple("Clock", Lock.clock(this), Kit.CLOCK), Triple("Claude", "com.anthropic.claude", Kit.APPS),
             Triple("pm", "dev.georgeamccarthy.pm", Kit.APPS), Triple("Keep", "com.google.android.keep", Kit.APPS),
-            Triple("Recorder", "com.google.android.apps.recorder", Kit.APPS))
+            Triple("Recorder", "com.google.android.apps.recorder", Kit.APPS),
+            Triple("Waking Up", "org.wakingup.android", Kit.APPS))
         for ((label, pkg, ic) in apps)
             if (pkg != null && packageManager.getLaunchIntentForPackage(pkg) != null) k.row(r, ic, label, null) { Lock.launch(this, pkg) }
     }
