@@ -153,16 +153,18 @@ def post(msg):
 
 # ---- starting ----
 
-def start(end, keys=True, net=False, broadcast=True, session=None):
+def start(end, keys=True, net=False, broadcast=True, session=None, screen=False):
     if active(state()):
         notify("Lockdown", "A lockdown is already running."); return
-    save({"end": end, "keys": keys, "net": net, "session": session,
-          "win": active_window().get("address") if keys else None})
+    save({"end": end, "keys": keys, "net": net, "session": session, "screen": screen,
+          "win": active_window().get("address") if keys and not screen else None})
     if session: apply_policy(); workspace_keys(False)
-    if keys: fullscreen()
+    if keys and not screen: fullscreen()
+    if screen: screen_on(end)
     if keys: keys_lock()
     if net: net_on()
-    if session:
+    if screen: pass  # the lock screen says it all
+    elif session:
         n = sum(1 for _ in open(FOCUS_LIST))
         notify("Focus session", f"Until {hhmm(end)}: {', '.join(c.split('.')[-1] for c in session['classes'])} and {n} allowed pages.")
     else:
@@ -608,6 +610,26 @@ def release_held():
                          start_new_session=True)
 
 
+SCREEN_QML = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lockdown-screen.qml")
+SCREEN = None  # the running lock screen (a Quickshell overlay above everything, holding the keyboard)
+SCREEN_LOCK = threading.Lock()  # the listener and the enforcer both call screen_on
+
+
+def screen_on(end):
+    """Start the lock screen, or restart it if it died. It quits by itself at `end`."""
+    global SCREEN
+    with SCREEN_LOCK:
+        if SCREEN and SCREEN.poll() is None: return
+        SCREEN = subprocess.Popen(["qs", "-p", SCREEN_QML], env={**os.environ, "LOCKDOWN_END": str(int(end))},
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def screen_off():
+    global SCREEN
+    if SCREEN and SCREEN.poll() is None: SCREEN.terminate()
+    SCREEN = None
+
+
 def keep_window(s):
     """If something else grabbed focus or fullscreen, put the locked window back."""
     want = s.get("win")
@@ -754,6 +776,7 @@ def enforce():
             if s.get("keys"):
                 if submap() != "lockdown": keys_lock()
                 keep_window(s)
+            if s.get("screen"): screen_on(s["end"])
             if s.get("net") and time.time() - last_net > 120:
                 net_on(); last_net = time.time()  # re-resolve allowlist IPs
             if s.get("session"):
@@ -761,7 +784,7 @@ def enforce():
             was = s
         elif was is not None or submap().startswith("lockdown"):
             if (was or {}).get("session"): end_session(was)
-            keys_unlock(); net_off(); last_net = 0
+            keys_unlock(); net_off(); screen_off(); last_net = 0
             if was is not None: log("end"); notify("Lockdown over", "Everything's unlocked.")
             release_held()
             save({"end": 0}); was = None
@@ -782,7 +805,7 @@ def check_ack(end):
 
 def listen():
     if not TOPIC: return
-    since = "1m"  # after a drop, replay what was missed (ntfy keeps 12h)
+    since = "12h"  # on start, catch up on a lockdown already running elsewhere; after a drop, replay what was missed
     while True:
         try:
             with urllib.request.urlopen(sync_req(f"{SERVER}/{TOPIC}/json?since={since}"), timeout=90) as stream:
@@ -810,7 +833,7 @@ def listen():
                         if t > time.time(): threading.Thread(target=check_ack, args=(t,), daemon=True).start()
                         continue
                     if t > time.time() and not active(state()):
-                        start(t, keys=True, broadcast=False)  # the other device locked: follow at once, no prompt
+                        start(t, keys=True, screen=True, broadcast=False)  # the other device locked: lock screen at once, no prompt
         except Exception as e:
             print("ntfy stream:", e, file=sys.stderr)
         time.sleep(5)
