@@ -3,4 +3,4 @@ Description=Bedtime lockdown check
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/lockdown-bedtime
+ExecStart=/usr/local/bin/lockdown-bedtime check

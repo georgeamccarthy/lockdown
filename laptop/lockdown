@@ -111,7 +111,9 @@ def keys_unlock(): hl('hl.dispatch(hl.dsp.submap("reset"))')
 
 
 def root(*a, data=None):
-    """The root helper reads its input from stdin, never from a path, so it can't be used to read root's files."""
+    """The root helper reads its input from stdin, never from a path, so it can't be used to read root's files.
+    sudo is off during bedtime, so wait for that to end rather than leave a block half lifted."""
+    while os.path.exists("/run/lockdown-bedtime"): time.sleep(5)
     return subprocess.run(["sudo", "-n", NET, *a], input=data, capture_output=True, text=True)
 
 

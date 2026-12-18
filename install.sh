@@ -1,7 +1,7 @@
 #!/bin/bash
 # Install Lockdown for the current user on Omarchy (Hyprland). Re-run any time to update; your settings are kept.
 #   ./install.sh                         install, asking whether to set up bedtime
-#   ./install.sh --bedtime 00:00-06:00   also power the laptop off every night in that window
+#   ./install.sh --bedtime 00:00-06:00   also lock the laptop every night in that window
 #   ./install.sh --no-bedtime            skip the bedtime question
 # The command is linked to this checkout, so keep the folder where it is (git pull + re-run to update).
 set -euo pipefail
@@ -87,12 +87,12 @@ fi
 if [[ $bed == ask ]]; then
   if [[ -e /etc/lockdown/bedtime.conf ]]; then bed=keep
   elif [[ -t 0 ]]; then
-    echo; echo "Bedtime powers this laptop off every night in a window you choose (and locks the phone)."
+    echo; echo "Bedtime locks this laptop every night in a window you choose, with no way to unlock it early (and locks the phone)."
     read -rp "Bedtime window, e.g. 00:00-06:00 (blank for none): " bed; bed=${bed:-no}
   else bed=no; fi
 fi
 if [[ $bed =~ ^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
-  say "Bedtime ${bed%-*}–${bed#*-}: the laptop powers off inside it (warnings 15, 5 and 1 min before)"
+  say "Bedtime ${bed%-*}–${bed#*-}: the laptop locks inside it (warnings 15, 5 and 1 min before)"
   sudo install -d -m755 /etc/lockdown
   printf '# Bedtime window (24h HH:MM). Change with: ./install.sh --bedtime HH:MM-HH:MM\nSTART=%s\nEND=%s\n' "${bed%-*}" "${bed#*-}" \
     | sudo install -o root -g root -m644 /dev/stdin /etc/lockdown/bedtime.conf
@@ -102,8 +102,10 @@ elif [[ $bed != no && $bed != keep ]]; then
 fi
 if [[ $bed == keep ]]; then
   sudo install -o root -g root -m755 "$REPO/laptop/lockdown-bedtime" /usr/local/bin/lockdown-bedtime
-  sudo install -o root -g root -m644 "$REPO/laptop/lockdown-bedtime.service" "$REPO/laptop/lockdown-bedtime.timer" /etc/systemd/system/
+  sudo install -o root -g root -m644 "$REPO/laptop/lockdown-bedtime.service" "$REPO/laptop/lockdown-bedtime.timer" \
+    "$REPO/laptop/lockdown-bedtime-screen.service" /etc/systemd/system/
   sudo systemctl daemon-reload
+  sudo systemctl enable lockdown-bedtime-screen.service >/dev/null 2>&1
   sudo systemctl enable --now lockdown-bedtime.timer >/dev/null 2>&1
 fi
 

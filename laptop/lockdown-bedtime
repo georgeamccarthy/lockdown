@@ -1,41 +1,219 @@
-#!/bin/bash
-# Root, every minute (lockdown-bedtime.timer): power off inside the bedtime window, warn before it.
-# NOW=HHMM DRY=1 lockdown-bedtime  -> test without acting.
-set -euo pipefail
-source /etc/lockdown/bedtime.conf
-# One-night override from `lockdown bedtime tonight`
-if [[ -n ${TONIGHT:-} ]] && (( $(date +%s) < ${TONIGHT_UNTIL:-0} )); then START=${TONIGHT%-*}; END=${TONIGHT#*-}; fi
-m() { local t=${1/:/}; echo $(( 10#${t:0:2} * 60 + 10#${t:2:2} )); }
-now=$(m "${NOW:-$(date +%H%M)}"); s=$(m "$START"); e=$(m "$END")
-inside=0
-if (( s <= e )); then (( now >= s && now < e )) && inside=1
-else (( now >= s || now < e )) && inside=1; fi
-until_start=$(( (s - now + 1440) % 1440 ))
+#!/usr/bin/python3 -I
+"""lockdown-bedtime: the laptop's bedtime lock. Runs as root.
 
-say() {  # notify every graphical user session
-  [[ ${DRY:-} ]] && { echo "notify: $1"; return; }
-  for bus in /run/user/*/bus; do
-    uid=$(basename "$(dirname "$bus")")
-    sudo -u "#$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" notify-send -u critical "Bedtime" "$1" 2>/dev/null || true
-  done
-}
+  lockdown-bedtime check            (timer, every minute) warn before bedtime, start the lock inside it;
+                                    power off if the lock won't hold. NOW=HH:MM DRY=1 to test without acting.
+  lockdown-bedtime screen           (lockdown-bedtime-screen.service) hold the lock until bedtime ends
+  lockdown-bedtime screen --until EPOCH   the same, until a set time (for testing)
+  lockdown-bedtime release          lift the lock (refused inside bedtime)
 
-# Machines without a working RTC (e.g. Asahi) resume the clock from the last shutdown time (often bedtime itself)
-# until NTP syncs. So don't act on an unsynced clock, unless it stays unsynced past 10 min of
-# uptime (offline), in which case trust it rather than leave an easy way round bedtime.
-synced() { [[ -e /run/systemd/timesync/synchronized ]] || [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]]; }
-uptime_s=$(cut -d. -f1 /proc/uptime)
-if [[ -z ${NOW:-} ]] && ! synced && (( uptime_s < 600 )); then
-  [[ ${DRY:-} ]] && echo "clock not synced yet (uptime ${uptime_s}s), skipping"
-  exit 0
-fi
+The lock is a text console of its own, with the kernel told to refuse console switches, so the desktop keeps running
+but gets no screen, keyboard or mouse. While it's up, sudo/su/pkexec are mounted nosuid, polkit refuses admins and
+new logins are refused. All of that lives in /run or in mounts, so a reboot clears it; at boot the service runs before
+the login screen and takes the lock again.
+"""
+import fcntl, glob, os, shutil, subprocess, sys, time
 
-if (( inside )); then
-  [[ ${DRY:-} ]] && { echo "would power off"; exit 0; }
-  say "Bedtime ($START–$END). Powering off."; sleep 5; systemctl poweroff
-elif (( until_start == 15 || until_start == 5 || until_start == 1 )); then
-  say "Laptop powers off in $until_start min (bedtime $START–$END). Save your work."
-else
-  [[ ${DRY:-} ]] && echo "outside window, $until_start min to start"
-fi
-exit 0
+CONF = "/etc/lockdown/bedtime.conf"
+RUN = "/run/lockdown-bedtime"
+LOCKED, OLD_VT, UNTIL = f"{RUN}/locked", f"{RUN}/vt", f"{RUN}/until"
+POLKIT = "/run/polkit-1/rules.d/00-lockdown-bedtime.rules"
+NOLOGIN = "/run/nologin"
+UNIT = "lockdown-bedtime-screen.service"
+SUID = ("/usr/bin/sudo", "/usr/bin/su", "/usr/bin/pkexec", "/usr/bin/ksu")
+VT = 12  # above logind's automatic login consoles (1-6)
+VT_ACTIVATE, VT_DISALLOCATE, VT_LOCKSWITCH, VT_UNLOCKSWITCH = 0x5606, 0x5608, 0x560B, 0x560C
+KDSKBMODE, K_UNICODE, K_OFF = 0x4B45, 3, 4
+
+
+def run(*a): return subprocess.run(a, capture_output=True, text=True)
+
+
+# ---- the window ----
+
+def conf():
+    try: return dict(l.strip().split("=", 1) for l in open(CONF) if "=" in l and not l.startswith("#"))
+    except FileNotFoundError: return {}
+
+
+def window(kv, now):
+    """(start, end) in force at `now` (epoch), or None without a bedtime."""
+    if kv.get("TONIGHT") and now < int(kv.get("TONIGHT_UNTIL") or 0): return tuple(kv["TONIGHT"].split("-"))
+    return (kv["START"], kv["END"]) if kv.get("START") and kv.get("END") else None
+
+
+def mins(hm): return int(hm[:2]) * 60 + int(hm[-2:])
+
+
+def inside(w, m):
+    s, e = map(mins, w)
+    return s <= m < e if s <= e else m >= s or m < e
+
+
+def ends_at(now=None):
+    """Epoch when the lock running at `now` ends, or 0 if there shouldn't be one."""
+    now = now or time.time()
+    try: test = int(open(UNTIL).read())
+    except (FileNotFoundError, ValueError): test = 0
+    if test > now: return test
+    w = window(conf(), now)
+    t = time.localtime(now)
+    if not w or not inside(w, t.tm_hour * 60 + t.tm_min): return 0
+    e = mins(w[1])
+    at = lambda d: time.mktime((t.tm_year, t.tm_mon, t.tm_mday + d, e // 60, e % 60, 0, 0, 0, -1))
+    return next(x for x in map(at, (0, 1, 2)) if x > now)
+
+
+# ---- ways to become root ----
+
+def block_admin():
+    for f in SUID:
+        if os.path.exists(f) and not os.statvfs(f).f_flag & os.ST_NOSUID: run("mount", "--bind", "-o", "nosuid", f, f)
+    bad = [f for f in SUID if os.path.exists(f) and not os.statvfs(f).f_flag & os.ST_NOSUID]
+    if bad: raise RuntimeError(f"couldn't disable {bad}")
+    if not os.path.exists(POLKIT):
+        os.makedirs(os.path.dirname(POLKIT), mode=0o755, exist_ok=True)
+        with open(POLKIT, "w") as f:
+            f.write('polkit.addRule(function(a, s) { if (s.user != "root" && s.isInGroup("wheel")) return polkit.Result.NO; });\n')
+        os.chmod(POLKIT, 0o644)
+        run("systemctl", "try-restart", "polkit.service")
+    if not os.path.exists(NOLOGIN):
+        with open(NOLOGIN, "w") as f: f.write("Bedtime.\n")
+    for l in run("loginctl", "list-sessions", "--no-legend").stdout.splitlines():
+        sid = l.split()[0]
+        if run("loginctl", "show-session", sid, "-p", "Remote", "--value").stdout.strip() == "yes":
+            run("loginctl", "terminate-session", sid)
+
+
+def allow_admin():
+    for f in SUID:
+        for _ in range(5):  # (more than one if it was ever stacked)
+            if f not in {l.split()[4] for l in open("/proc/self/mountinfo")}: break
+            run("umount", "-l", f)
+    if os.path.exists(POLKIT):
+        os.remove(POLKIT); run("systemctl", "try-restart", "polkit.service")
+    if os.path.exists(NOLOGIN): os.remove(NOLOGIN)
+
+
+# ---- the console ----
+
+def active_vt(): return open("/sys/class/tty/tty0/active").read().strip()
+
+
+def switch(tty, vt):
+    """Show console `vt` and stop the kernel switching away from it."""
+    fcntl.ioctl(tty, VT_UNLOCKSWITCH, 0)
+    end = time.monotonic() + 10
+    while active_vt() != f"tty{vt}":
+        if time.monotonic() > end: raise RuntimeError(f"console stuck on {active_vt()}")
+        try: fcntl.ioctl(tty, VT_ACTIVATE, vt)
+        except OSError: pass
+        time.sleep(0.2)
+
+
+def draw(tty, end):
+    left = int(max(0, end - time.time()) + 59) // 60
+    lines = ["Bedtime", "", f"until {time.strftime('%H:%M', time.localtime(end))}", "", f"{left // 60}h {left % 60:02d}m left"]
+    cols, rows = os.get_terminal_size(tty)
+    out = "\033[2J"
+    for i, l in enumerate(lines):
+        out += f"\033[{max(1, (rows - len(lines)) // 2 + i)};{max(1, (cols - len(l)) // 2 + 1)}H{l}"
+    os.write(tty, out.encode())
+
+
+def screen():
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
+    if "--until" in sys.argv:
+        with open(UNTIL, "w") as f: f.write(sys.argv[sys.argv.index("--until") + 1])
+    end = ends_at()
+    if not end:
+        if os.path.exists(OLD_VT): release()
+        return
+    if run("plymouth", "--ping").returncode == 0: run("plymouth", "quit")  # at boot: the splash has the screen
+    if not os.path.exists(OLD_VT):
+        with open(OLD_VT, "w") as f: f.write(active_vt()[3:])
+    tty = os.open(f"/dev/tty{VT}", os.O_RDWR | os.O_NOCTTY)
+    block_admin()
+    switch(tty, VT)
+    fcntl.ioctl(tty, VT_LOCKSWITCH, 0)
+    fcntl.ioctl(tty, KDSKBMODE, K_OFF)
+    for font in (("-d", "ter-v32b"), ("ter-v32b",)):
+        if run("setfont", "-C", f"/dev/tty{VT}", *font).returncode == 0: break
+    os.write(tty, b"\033[?25l\033[9;5]")  # no cursor; blank after 5 minutes (a key wakes it)
+    shown = None
+    while True:
+        end = ends_at()
+        if not end: break
+        if active_vt() != f"tty{VT}":
+            switch(tty, VT); fcntl.ioctl(tty, VT_LOCKSWITCH, 0)
+        now = (end, int(end - time.time()) // 60)
+        if now != shown: draw(tty, end); shown = now
+        if not os.path.exists(LOCKED): open(LOCKED, "w").close()
+        time.sleep(1)
+    os.close(tty)
+    release()
+
+
+def release():
+    if ends_at(): sys.exit("It's bedtime.")
+    tty = os.open("/dev/tty0", os.O_RDWR | os.O_NOCTTY)
+    try: old = int(open(OLD_VT).read())
+    except (FileNotFoundError, ValueError): old = 1
+    try:
+        allow_admin()
+        t = os.open(f"/dev/tty{VT}", os.O_RDWR | os.O_NOCTTY)
+        fcntl.ioctl(t, KDSKBMODE, K_UNICODE); os.write(t, b"\033c"); os.close(t)
+        switch(tty, old)
+        try: fcntl.ioctl(tty, VT_DISALLOCATE, VT)
+        except OSError: pass
+    finally:
+        fcntl.ioctl(tty, VT_UNLOCKSWITCH, 0)
+        os.close(tty)
+        shutil.rmtree(RUN, ignore_errors=True)
+
+
+# ---- every minute ----
+
+def say(msg):
+    if os.environ.get("DRY"): print("notify:", msg); return
+    for bus in glob.glob("/run/user/*/bus"):
+        uid = int(bus.split("/")[3])
+        try:
+            subprocess.run(["notify-send", "-u", "critical", "Bedtime", msg], user=uid, group=os.stat(bus).st_gid, extra_groups=[],
+                           env={"DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}", "PATH": "/usr/bin"}, capture_output=True, timeout=5)
+        except Exception as e: print("notify:", e, file=sys.stderr)
+
+
+def holding():
+    return (os.path.exists(LOCKED) and run("systemctl", "is-active", UNIT).stdout.strip() in ("active", "activating")
+            and active_vt() == f"tty{VT}")
+
+
+def check():
+    dry, now = os.environ.get("DRY"), os.environ.get("NOW")
+    w = window(conf(), time.time())
+    if not w: return
+    t = time.localtime()
+    m = mins(now) if now else t.tm_hour * 60 + t.tm_min
+    if inside(w, m):
+        if dry: print("would lock"); return
+        if holding(): return
+        run("systemctl", "reset-failed", UNIT)
+        run("systemctl", "start", "--no-block", UNIT)
+        for _ in range(60):
+            if holding(): return
+            if not ends_at(): return
+            time.sleep(0.5)
+        print("the lock didn't hold: powering off", file=sys.stderr)
+        run("systemctl", "poweroff")
+        return
+    if not dry and os.path.exists(OLD_VT) and run("systemctl", "is-active", UNIT).stdout.strip() not in ("active", "activating"):
+        run("systemctl", "start", "--no-block", UNIT)  # it died near the end: let it clean up
+    left = (mins(w[0]) - m) % 1440
+    if left in (15, 5, 1): say(f"Laptop locks in {left} min (bedtime {w[0]}–{w[1]}). Save your work.")
+    elif dry: print(f"outside window, {left} min to start")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
+    {"check": check, "screen": screen, "release": release}.get(cmd, lambda: sys.exit(__doc__))()
