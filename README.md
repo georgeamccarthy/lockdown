@@ -67,6 +67,7 @@ lockdown lockout add|remove|list ...
 lockdown status          what's locked and for how long
 lockdown pair            QR code for the phone app
 lockdown bedtime HH:MM-HH:MM            change bedtime on the laptop and phone
+lockdown bedtime off                    no bedtime, on both
 lockdown bedtime tonight HH:MM[-HH:MM]  just for tonight (reverts itself next morning)
 ```
 
@@ -85,7 +86,7 @@ Everything lives in `~/.config/lockdown/`:
 
 `lockdown lockout edit` toggles entries in a menu. With a Track Everything server (my self-hosted screen-time tracker; anything that answers its `GET /api/rollup?from=&to=` with `{devices, rows: [[device_id, "web"|"app", host-or-app, hour, ms]]}` works) it starts from your most-used sites and apps over the last 30 days across both devices: set `track_server` and `track_token` (a read-only `viewer` device token) in `config.json`. Without it the menu shows your list and an Add… entry. Browsers, terminals, launchers and system UI are never suggested.
 
-Bedtime: `lockdown bedtime 23:30-06:30` sets it on the laptop and sends it to the phone over the sync channel (no cable). `lockdown bedtime tonight 00:00` moves it for one night only. The phone ignores changes during a lockdown. Restart the service after editing `config.json`: `systemctl --user restart lockdown`.
+Bedtime: `lockdown bedtime 23:30-06:30` sets it on the laptop and the phone; changing it in the phone app does the same. It's one setting: the newest change wins, and a device that was off catches up when it's back. `lockdown bedtime tonight 00:00` moves it for one night only. A change that arrives during a lockdown applies when it ends. Restart the service after editing `config.json`: `systemctl --user restart lockdown`.
 
 ### Releasing the phone app
 
@@ -99,7 +100,7 @@ Bedtime: `lockdown bedtime 23:30-06:30` sets it on the laptop and sends it to th
 - **Internet block**: an `nftables` table (`inet lockdown`) that rejects outgoing traffic except the allowlist, re-resolved every 2 minutes.
 - **Bedtime**: `lockdown-bedtime` (root, checked every minute) switches to a text console of its own and tells the kernel to refuse console switches (`VT_LOCKSWITCH`), so the desktop gets no screen, keyboard or mouse. Meanwhile `sudo`, `su` and `pkexec` are bind-mounted `nosuid`, a polkit rule refuses admin actions, new logins are refused (`/run/nologin`) and remote sessions are closed. At boot the same service runs before the login screen. If it's killed it restarts with the console still locked; if the lock can't be held, the laptop powers off. To try it: `sudo systemd-run /usr/local/bin/lockdown-bedtime screen --until $(date -d '+1 min' +%s)`.
 - **Root helper**: `/usr/local/bin/lockdown-net` is the only thing that runs as root. It takes its lists on stdin, accepts only hostname/IP/URL-shaped lines, and never reads a file it's given.
-- **Sync**: plain-text messages (`LOCK <end-time> <device>`, which the phone answers with `ACK <end-time> <device>`) on a [ntfy](https://ntfy.sh) topic. Both sides reconnect with the last message they saw, so a lockdown sent while one was offline still arrives. The topic name is the only secret: keep the `lockdown pair` link private, since anyone who has it can lock your devices (they can't unlock them or read anything). If a paired phone doesn't confirm a lockdown within two minutes, the laptop shows a warning. To use your own ntfy server, set `server` in `config.json` and pair again.
+- **Sync**: plain-text messages (`LOCK <end-time> <device>`, which the phone answers with `ACK <end-time> <device>`) on a [ntfy](https://ntfy.sh) topic. Both sides reconnect with the last message they saw, so a lockdown sent while one was offline still arrives. The topic name is the only secret: keep the `lockdown pair` link private, since anyone who has it can lock your devices and change your bedtime (they can't unlock them or read anything). If a paired phone doesn't confirm a lockdown within two minutes, the laptop shows a warning. To use your own ntfy server, set `server` in `config.json` and pair again.
 - **Phone**: an Accessibility Service watches which app is in front and returns to the lock screen when it isn't allowed. A foreground service holds the sync connection, and the lock survives reboots.
 - State and a debug log are in `~/.local/state/lockdown/` (`log.jsonl` records every window allowed or moved away and why).
 

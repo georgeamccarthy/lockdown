@@ -50,7 +50,52 @@ object Lock {
     fun usualBedtime(c: Context) = prefs(c).getString("bed", null)  // "HH:MM-HH:MM" or null for none
     private val HHMM = Regex("^([01]\\d|2[0-3]):[0-5]\\d$")
     fun validBed(b: String) = b.split("-").let { it.size == 2 && it.all { t -> HHMM.matches(t) } }
-    fun setBedtime(c: Context, b: String?) = prefs(c).edit().putString("bed", b?.takeIf { validBed(it) }).apply()
+
+    // Bedtime is one setting shared with the laptop: the usual window, tonight's override and when it last changed.
+    // Each device sends all of it, "BED <window|off> <tonight|-> <until> <at> <device>", when it changes and every
+    // 6 hours (ntfy keeps messages for 12). The newest change wins; during a lockdown it waits until that ends.
+    private fun bedAt(c: Context) = prefs(c).getLong("bed_at", 0)
+    @Synchronized fun setBedtime(c: Context, b: String?) {
+        val at = maxOf(System.currentTimeMillis() / 1000, bedAt(c) + 1)
+        saveBed(c, b?.takeIf { validBed(it) } ?: "off", "-", 0, at)
+        thread { syncBed(c) }
+    }
+    private fun saveBed(c: Context, usual: String, tonight: String, until: Long, at: Long) {
+        prefs(c).edit().putString("bed", usual.takeIf { it != "off" }).putString("bed_tmp", tonight.takeIf { it != "-" })
+            .putLong("bed_tmp_until", until).putLong("bed_at", at).remove("bed_in").commit()
+    }
+    @Synchronized private fun bedReceived(c: Context, p: List<String>) {
+        val until = p[3].toLongOrNull() ?: return; val at = p[4].toLongOrNull() ?: return
+        if ((p[1] != "off" && !validBed(p[1])) || (p[2] != "-" && !validBed(p[2]))) return
+        if (at > System.currentTimeMillis() / 1000 + 3600) return  // a clock that's far ahead would win for ever
+        val waiting = prefs(c).getString("bed_in", null)?.split(" ")?.get(3)?.toLongOrNull() ?: 0
+        if (at <= maxOf(bedAt(c), waiting)) return
+        if (active(c)) {
+            prefs(c).edit().putString("bed_in", p.subList(1, 5).joinToString(" ")).commit()
+            thread { post(c, "BEDNO $at $DEVICE") }
+            return
+        }
+        applyBed(c, p[1], p[2], until, at)
+    }
+    private fun applyBed(c: Context, usual: String, tonight: String, until: Long, at: Long) {
+        saveBed(c, usual, tonight, until, at)
+        prefs(c).edit().putLong("bed_sent", at).putLong("bed_sent_time", System.currentTimeMillis()).apply()  // both have it now
+        thread { post(c, "BEDOK $at $DEVICE") }
+    }
+    /** Apply a change that came in during a lockdown, and send ours if it's new or 6 hours have passed (blocking). */
+    @Synchronized fun syncBed(c: Context) {
+        val w = prefs(c).getString("bed_in", null)?.split(" ")
+        if (w != null && !active(c)) {
+            if (w[3].toLong() > bedAt(c)) applyBed(c, w[0], w[1], w[2].toLong(), w[3].toLong()) else prefs(c).edit().remove("bed_in").apply()
+        }
+        val at = bedAt(c); val now = System.currentTimeMillis()
+        if (at == 0L || topic(c) == null) return
+        if (at == prefs(c).getLong("bed_sent", 0) && now - prefs(c).getLong("bed_sent_time", 0) < 6 * 3600_000L) return
+        val until = prefs(c).getLong("bed_tmp_until", 0)
+        val tonight = prefs(c).getString("bed_tmp", null)?.takeIf { until * 1000 > now }
+        if (post(c, "BED ${usualBedtime(c) ?: "off"} ${tonight ?: "-"} ${if (tonight == null) 0 else until} $at $DEVICE"))
+            prefs(c).edit().putLong("bed_sent", at).putLong("bed_sent_time", now).apply()
+    }
 
     /** lockdown://pair?server=...&topic=...&bed=HH:MM-HH:MM. Returns an error message, or null when saved. */
     fun pair(c: Context, link: String): String? {
@@ -161,15 +206,7 @@ object Lock {
             thread { post(c, "ACK $end $DEVICE") }
             return
         }
-        if (p.size == 4 && p[0] == "BED" && p[3] != DEVICE) {  // BED <window> <until epoch, 0 = permanent> <device>
-            val until = p[2].toLongOrNull() ?: return
-            if (!validBed(p[1]) || (until != 0L && until * 1000 <= System.currentTimeMillis())) return
-            if (active(c)) { thread { post(c, "BEDNO $until $DEVICE") }; return }
-            if (until == 0L) prefs(c).edit().putString("bed", p[1]).remove("bed_tmp").remove("bed_tmp_until").apply()
-            else prefs(c).edit().putString("bed_tmp", p[1]).putLong("bed_tmp_until", until).apply()
-            thread { post(c, "BEDOK $until $DEVICE") }
-            return
-        }
+        if (p.size == 6 && p[0] == "BED" && p[5] != DEVICE) { bedReceived(c, p); return }
         if (p.size != 3 || p[2] == DEVICE) return
         val end = p[1].toLongOrNull() ?: return
         if (p[0] != "LOCK" || end * 1000 <= System.currentTimeMillis()) return
@@ -190,13 +227,14 @@ object Lock {
         }
     }
 
-    fun post(c: Context, msg: String) = runCatching {
-        val topic = topic(c) ?: return@runCatching
+    fun post(c: Context, msg: String): Boolean = runCatching {
+        val topic = topic(c) ?: return@runCatching false
         val conn = URL("${server(c)}/$topic").openConnection() as HttpURLConnection
+        conn.connectTimeout = 10_000; conn.readTimeout = 10_000
         conn.requestMethod = "POST"; conn.doOutput = true
         conn.outputStream.use { it.write(msg.toByteArray()) }
-        conn.responseCode; conn.disconnect()
-    }
+        (conn.responseCode in 200..299).also { conn.disconnect() }
+    }.getOrDefault(false)
 
     fun channels(c: Context) {
         val nm = c.getSystemService(NotificationManager::class.java)
@@ -221,7 +259,8 @@ class BlockerService : AccessibilityService() {
             if (Lock.active(this@BlockerService) && fg !in Lock.allowed(this@BlockerService) && fg != "com.android.systemui")
                 startActivity(Intent(this@BlockerService, LockActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             else if (Lock.blockedApp(this@BlockerService, fg)) leaveApp(fg)
-            if (++n % 3 == 0) thread { Lock.catchUp(this@BlockerService) } // backstop if the sync stream is down
+            val poll = ++n % 3 == 0
+            thread { if (poll) Lock.catchUp(this@BlockerService); Lock.syncBed(this@BlockerService) } // backstop if the sync stream is down
             Update.maybe(this@BlockerService)
             h.postDelayed(this, 20_000)
         }

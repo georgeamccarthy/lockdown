@@ -192,10 +192,9 @@ def holding():
 def check():
     dry, now = os.environ.get("DRY"), os.environ.get("NOW")
     w = window(conf(), time.time())
-    if not w: return
     t = time.localtime()
     m = mins(now) if now else t.tm_hour * 60 + t.tm_min
-    if inside(w, m):
+    if w and inside(w, m):
         if dry: print("would lock"); return
         if holding(): return
         run("systemctl", "reset-failed", UNIT)
@@ -209,6 +208,7 @@ def check():
         return
     if not dry and os.path.exists(OLD_VT) and run("systemctl", "is-active", UNIT).stdout.strip() not in ("active", "activating"):
         run("systemctl", "start", "--no-block", UNIT)  # it died near the end: let it clean up
+    if not w: return
     left = (mins(w[0]) - m) % 1440
     if left in (15, 5, 1): say(f"Laptop locks in {left} min (bedtime {w[0]}–{w[1]}). Save your work.")
     elif dry: print(f"outside window, {left} min to start")

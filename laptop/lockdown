@@ -13,6 +13,7 @@
   lockdown status          show what's locked
   lockdown bedtime         show the bedtime window
   lockdown bedtime HH:MM-HH:MM          change it on the laptop and the phone
+  lockdown bedtime off                  no bedtime, on both
   lockdown bedtime tonight HH:MM[-HH:MM] just for tonight (reverts itself in the morning)
   lockdown pair            show the QR code that links the phone app to this laptop
   lockdown daemon          (systemd) enforce locks, sync with the phone over ntfy
@@ -35,6 +36,8 @@ PEERS = os.path.expanduser("~/.local/state/lockdown/peers")  # devices that have
 LOG = os.path.expanduser("~/.local/state/lockdown/log.jsonl")  # what was allowed/blocked and why (for debugging)
 BEDTIME = "/etc/lockdown/bedtime.conf"
 NET = "/usr/local/bin/lockdown-net"
+WINDOW = re.compile(r"([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d")
+BED_IN = [None]  # the newest bedtime from the phone, until bed_sync applies it
 HOME = os.path.expanduser("~")
 
 # Browsers whose tabs a focus session can read and whose sites it can limit (Chromium managed policy).
@@ -148,9 +151,9 @@ def sync_req(url, data=None):
 
 
 def post(msg):
-    if not TOPIC: return
-    try: urllib.request.urlopen(sync_req(f"{SERVER}/{TOPIC}", msg.encode()), timeout=10)
-    except Exception as e: print("ntfy post failed:", e, file=sys.stderr)
+    if not TOPIC: return False
+    try: urllib.request.urlopen(sync_req(f"{SERVER}/{TOPIC}", msg.encode()), timeout=10).close(); return True
+    except Exception as e: print("ntfy post failed:", e, file=sys.stderr); return False
 
 
 # ---- starting ----
@@ -702,31 +705,76 @@ def lockdown_status():
 
 # ---- pairing ----
 
+# One setting shared with the phone: the usual window, tonight's override and when it was last changed (AT). Each device
+# sends the whole thing as "BED <window|off> <tonight|-> <until> <at> <device>" when it changes and every 6 hours
+# (ntfy keeps messages for 12); the newest AT wins. During a lockdown a change waits until it ends.
+
+def bed_state():
+    """(usual window or "off", tonight's window or "-", its end, changed at)"""
+    try: kv = dict(l.strip().split("=", 1) for l in open(BEDTIME) if "=" in l and not l.startswith("#"))
+    except FileNotFoundError: kv = {}
+    usual = f"{kv['START']}-{kv['END']}" if kv.get("START") and kv.get("END") else "off"
+    until = int(kv.get("TONIGHT_UNTIL") or 0)
+    on = kv.get("TONIGHT") and until > time.time()
+    return usual, kv["TONIGHT"] if on else "-", until if on else 0, int(kv.get("AT") or 0)
+
+
 def bedtime():
-    try: kv = dict(l.strip().split("=", 1) for l in open(BEDTIME) if "=" in l and not l.startswith("#"))
-    except FileNotFoundError: return None
-    return f"{kv['START']}-{kv['END']}" if "START" in kv and "END" in kv else None
+    w = bed_state()[0]
+    return None if w == "off" else w
 
 
-def bedtime_tonight():
-    """The one-night override as (window, until), or None."""
-    try: kv = dict(l.strip().split("=", 1) for l in open(BEDTIME) if "=" in l and not l.startswith("#"))
-    except FileNotFoundError: return None
-    if kv.get("TONIGHT") and int(kv.get("TONIGHT_UNTIL", 0)) > time.time(): return kv["TONIGHT"], int(kv["TONIGHT_UNTIL"])
-    return None
+def bed_locked(): return active(state()) or os.path.exists("/run/lockdown-bedtime")
+
+
+def bed_write(usual, tonight, until, at):
+    return subprocess.run(["sudo", "-n", NET, "bedtime", usual, tonight, str(until), str(at)], capture_output=True).returncode == 0
+
+
+def bed_parse(p):
+    """A BED message from another device as (usual, tonight, until, at), or None."""
+    if len(p) != 6 or p[0] != "BED" or p[5] == DEVICE or not (p[3].isdigit() and p[4].isdigit()): return None
+    if not (p[1] == "off" or WINDOW.fullmatch(p[1])) or not (p[2] == "-" or WINDOW.fullmatch(p[2])): return None
+    if int(p[4]) > time.time() + 3600: return None  # a clock that's far ahead would win for ever
+    return p[1], p[2], int(p[3]), int(p[4])
+
+
+def bed_sync():
+    """Daemon thread: apply the phone's changes (when nothing's locked) and send ours."""
+    sent, sent_at, held = None, 0, None
+    while True:
+        time.sleep(1)
+        try:
+            new = BED_IN[0]
+            if new:
+                if new[3] <= bed_state()[3]: BED_IN[0] = None
+                elif bed_locked():
+                    if held != new: post(f"BEDNO {new[3]} {DEVICE}"); held = new
+                elif bed_write(*new):
+                    post(f"BEDOK {new[3]} {DEVICE}")
+                    notify("Bedtime changed on the phone", bed_text()); log("bedtime", to=bed_text())
+                    sent, sent_at = bed_state()[3], time.time()  # both have it now
+            cur = bed_state()
+            if cur[3] and (cur[3] != sent or time.time() - sent_at > 6 * 3600):
+                if post("BED " + " ".join(map(str, cur)) + f" {DEVICE}"): sent, sent_at = cur[3], time.time()
+                else: time.sleep(10)
+        except Exception as e: print("bedtime sync:", e, file=sys.stderr)
+
+
+def bed_text():
+    usual, tonight, until, _ = bed_state()
+    return f"Bedtime {usual}" + (f", tonight {tonight} (until {time.strftime('%a %H:%M', time.localtime(until))})" if until else "")
 
 
 def set_bedtime(a):
-    import re, datetime as dt
-    if not a:
-        t = bedtime_tonight()
-        print(f"Bedtime {bedtime() or 'off'}" + (f", tonight {t[0]} (until {time.strftime('%a %H:%M', time.localtime(t[1]))})" if t else "")); return
-    if active(state()): sys.exit("Can't change bedtime during a lockdown.")
+    import datetime as dt
+    if not a: print(bed_text()); return
+    if bed_locked(): sys.exit("Can't change bedtime during a lockdown.")
     tonight = a[0] == "tonight"
     w = a[1] if tonight and len(a) > 1 else a[0]
+    usual, until = bed_state()[0], 0
     if tonight and "-" not in w: w += "-" + (bedtime() or "-08:45").split("-")[1]
-    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d", w): sys.exit("Bedtime must look like 23:00-08:45.")
-    until = 0
+    if not WINDOW.fullmatch(w) and (tonight or w != "off"): sys.exit("Bedtime must look like 23:00-08:45 (or off).")
     if tonight:  # lasts until the end of the next window that starts at the new time
         now = dt.datetime.now().replace(second=0, microsecond=0)
         at = lambda hm, after: next(d for d in (after.replace(hour=int(hm[:2]), minute=int(hm[3:])) + dt.timedelta(days=i) for i in range(3)) if d > after)
@@ -735,21 +783,22 @@ def set_bedtime(a):
         us, ue = (bedtime() or "00:00-00:00").split("-")
         if (us <= w[6:] < ue) if us <= ue else (w[6:] >= us or w[6:] < ue): end = at(ue, end)
         until = int(end.timestamp())
-    if subprocess.run(["sudo", "-n", NET, "bedtime", w] + ([str(until)] if until else [])).returncode: sys.exit("Couldn't update the laptop's bedtime.")
-    sent = time.time()
-    post(f"BED {w} {until} {DEVICE}")
-    print(f"Laptop: bedtime {'tonight ' if tonight else ''}{w}" + (f" (until {time.strftime('%a %H:%M', time.localtime(until))})" if until else ""))
-    # Wait for the phone to confirm
+    sent = int(time.time()); changed = max(sent, bed_state()[3] + 1)
+    if not bed_write(usual if tonight else w, w if tonight else "-", until, changed): sys.exit("Couldn't update the laptop's bedtime.")
+    print("Laptop: " + bed_text())
+    if not TOPIC: return
+    # The daemon sends it; wait for the phone to confirm.
     for _ in range(10):
         time.sleep(2)
         try:
-            with urllib.request.urlopen(sync_req(f"{SERVER}/{TOPIC}/json?poll=1&since={int(sent) - 1}"), timeout=10) as r:
+            with urllib.request.urlopen(sync_req(f"{SERVER}/{TOPIC}/json?poll=1&since={sent - 1}"), timeout=10) as r:
                 for line in r:
                     p = json.loads(line).get("message", "").split()
-                    if p[:2] == ["BEDOK", str(until)] and p[-1] != DEVICE: print("Phone: updated."); return
-                    if p[:2] == ["BEDNO", str(until)] and p[-1] != DEVICE: print("Phone: refused (it's in a lockdown)."); return
+                    if len(p) != 3 or p[1] != str(changed) or p[2] == DEVICE: continue
+                    if p[0] == "BEDOK": print("Phone: updated."); return
+                    if p[0] == "BEDNO": print("Phone: it's in a lockdown, so it will change when that ends."); return
         except Exception: pass
-    print("Phone didn't confirm (offline?). It will pick the change up when it reconnects within 3h.")
+    print("Phone didn't confirm (offline?). It will pick the change up when it reconnects.")
 
 
 def pair():
@@ -824,6 +873,10 @@ def listen():
                             start_lockout(t, extra=p[3].split(","), broadcast=False)
                             post(f"ACK {t} {DEVICE}")  # so a sender like `pm lockout start` can confirm it
                         continue
+                    bed = bed_parse(p)
+                    if bed:
+                        if bed[3] > max(bed_state()[3], (BED_IN[0] or (0,) * 4)[3]): BED_IN[0] = bed
+                        continue
                     if len(p) != 3 or not p[1].isdigit(): continue
                     t = int(p[1])
                     if p[0] == "ACK" and p[2] != DEVICE:
@@ -849,7 +902,9 @@ def main():
     elif cmd == "daemon":
         if not active(state()): net_off()
         apply_policy()
-        threading.Thread(target=listen, daemon=True).start(); enforce()
+        threading.Thread(target=listen, daemon=True).start()
+        if TOPIC: threading.Thread(target=bed_sync, daemon=True).start()
+        enforce()
     elif cmd == "status": print(status())
     elif cmd == "pair": pair()
     elif cmd == "bedtime": set_bedtime(a[1:])

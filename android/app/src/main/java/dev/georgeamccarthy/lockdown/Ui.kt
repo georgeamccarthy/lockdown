@@ -206,7 +206,7 @@ class MainActivity : Activity() {
 
         k.section(r, "Settings")
         k.row(r, Kit.SLEEP, "Bedtime", Lock.usualBedtime(this)?.let { "${it.replace("-", "–")} every night: only Phone, Messages and Clock" } ?: "Off", Kit.MAGENTA) { bedtime() }
-        k.row(r, Kit.LAPTOP, "Laptop", if (paired) "Paired: lockdowns and lockouts sync both ways" else "Not paired: run lockdown pair on the laptop") { pair() }
+        k.row(r, Kit.LAPTOP, "Laptop", if (paired) "Paired: lockdowns, lockouts and bedtime sync both ways" else "Not paired: run lockdown pair on the laptop") { pair() }
         lateinit var upd: TextView
         upd = k.row(r, Kit.UPDATE, "Updates", if (Update.allowed(this)) "Version ${Update.version(this)}, updates itself from GitHub. Tap to check now."
                                               else "Version ${Update.version(this)}. Tap to let Lockdown update itself.") {
@@ -246,11 +246,13 @@ class MainActivity : Activity() {
         home()
     }
 
-    private fun bedtime() = form("Settings", "Bedtime", "Every night in this window only Phone, Messages and Clock work. Leave it blank for no bedtime.",
+    private fun bedtime() = form("Settings", "Bedtime", (if (paired) "Shared with the laptop: changing it here changes both. " else "") +
+        "Every night in this window only the essentials work. Leave it blank for no bedtime.",
         Lock.usualBedtime(this) ?: "", "23:00-08:45", InputType.TYPE_CLASS_TEXT, "Save") {
+        if (Lock.active(this)) return@form "Can't change bedtime during a lockdown."
         if (it.isNotEmpty() && !Lock.validBed(it)) return@form "Write it like 23:00-08:45."
         Lock.setBedtime(this, it.ifEmpty { null })
-        say((if (it.isEmpty()) "Bedtime off." else "Bedtime set to ${it.replace("-", "–")}.") to Kit.GREEN); null
+        say((if (it.isEmpty()) "Bedtime off." else "Bedtime set to ${it.replace("-", "–")}${if (paired) " on phone + laptop" else ""}.") to Kit.GREEN); null
     }
 
     private fun pair() = form("Settings", "Pair with the laptop", (if (paired) "Paired. To pair again, " else "") +

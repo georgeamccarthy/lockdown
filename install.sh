@@ -94,7 +94,7 @@ fi
 if [[ $bed =~ ^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
   say "Bedtime ${bed%-*}–${bed#*-}: the laptop locks inside it (warnings 15, 5 and 1 min before)"
   sudo install -d -m755 /etc/lockdown
-  printf '# Bedtime window (24h HH:MM). Change with: ./install.sh --bedtime HH:MM-HH:MM\nSTART=%s\nEND=%s\n' "${bed%-*}" "${bed#*-}" \
+  printf '# Bedtime window (24h HH:MM). Change with: ./install.sh --bedtime HH:MM-HH:MM\nSTART=%s\nEND=%s\nAT=%s\n' "${bed%-*}" "${bed#*-}" "$(date +%s)" \
     | sudo install -o root -g root -m644 /dev/stdin /etc/lockdown/bedtime.conf
   bed=keep
 elif [[ $bed != no && $bed != keep ]]; then
