@@ -303,6 +303,7 @@ class LockActivity : Activity() {
         // The launcher isn't allowed, so every allowed app needs a row here or it can't be opened.
         val apps = listOf(Triple("Phone", Lock.dialer(this), Kit.PHONE), Triple("Messages", Lock.sms(this), Kit.MESSAGE),
             Triple("Clock", Lock.clock(this), Kit.CLOCK), Triple("Claude", "com.anthropic.claude", Kit.APPS),
+            Triple("Gemini", "com.google.android.apps.bard", Kit.APPS),
             Triple("pm", "dev.georgeamccarthy.pm", Kit.APPS), Triple("Keep", "com.google.android.keep", Kit.APPS),
             Triple("Recorder", "com.google.android.apps.recorder", Kit.APPS),
             Triple("Waking Up", "org.wakingup.android", Kit.APPS))

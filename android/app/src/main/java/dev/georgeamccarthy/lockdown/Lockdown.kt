@@ -115,7 +115,7 @@ object Lock {
     fun clock(c: Context): String? = c.packageManager.resolveActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS), 0)
         ?.activityInfo?.packageName?.takeIf { it != "android" }
     private var allowedCache = emptySet<String>() to 0L
-    /** This app, the default Phone/Messages/Clock apps, Google Keep, Recorder, Waking Up, Claude, pm, every enabled keyboard, and system permission/call screens. */
+    /** This app, the default Phone/Messages/Clock apps, Google Keep, Recorder, Waking Up, Claude, Gemini, pm, every enabled keyboard, and system permission/call screens. */
     fun allowed(c: Context): Set<String> {
         if (System.currentTimeMillis() - allowedCache.second < 60_000) return allowedCache.first
         val ime = c.getSystemService(InputMethodManager::class.java).enabledInputMethodList.map { it.packageName }
@@ -124,6 +124,8 @@ object Lock {
             "com.android.permissioncontroller", "com.google.android.permissioncontroller",
             "com.google.android.keep", "com.google.android.apps.recorder", "org.wakingup.android", "com.anthropic.claude",
             "dev.georgeamccarthy.pm",
+            // Gemini is a stub that opens inside the Google app, so both are needed (this allows Google Search too).
+            "com.google.android.apps.bard", "com.google.android.googlequicksearchbox",
         )).toSet()
         allowedCache = set to System.currentTimeMillis()
         return set
